@@ -4072,6 +4072,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
 # Uses the existing bot and existing database connection functions.
@@ -4108,6 +4109,11 @@ _CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
 # Active Change Movie sessions: one pending replacement per operator.
 _CHANGE_MOVIE_SESSIONS = {}
 _CHANGE_MOVIE_LOCK = threading.Lock()
+
+# Independent AI Movie Checker review sessions (separate from Change Movie).
+_AI_REVIEW_SESSIONS = {}       # operator_id -> active task session
+_AI_REVIEW_TASK_LOCKS = {}     # task_id -> operator_id
+_AI_REVIEW_LOCK = threading.RLock()
 
 # Debug-to-admin system removed. Calls remain harmless for compatibility.
 def group_clip_debug(*args, **kwargs):
@@ -4897,10 +4903,8 @@ def group_clip_send_not_found_to_user(payload):
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
-        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
-        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; "
-        "idan akwai fim din zan sanar da kai.</b>\n\n"
-        "<b>Mun gode sosai 🙏</b>"
+        "<b>Kayi hakuri Admin ya duba kuma ya sanar Dani cewa gayama ayanzu babu wannan fim din a garemu (Bamu dashi)</b>\n\n"
+        "<b>Mun gode da Amfani da AlgaitaBot🙏</b>"
     )
 
     # The saved Telegram IDs point to this user's exact copied video in the
@@ -4934,10 +4938,16 @@ def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_
         "<b>Status:</b> ⚠️ NOT FOUND IN MOVIE DATABASE\n"
         "Admin: a duba ko akwai wannan fim ko a yi masa rajista."
     )
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.row(
+        types.InlineKeyboardButton("Akwai ✅", callback_data=f"aireview_yes:{task_id}"),
+        types.InlineKeyboardButton("Babu ❌", callback_data=f"aireview_no:{task_id}")
+    )
     return bot.copy_message(chat_id=MOVIE_CHECKER,
                             from_chat_id=int(payload["telegram_chat_id"]),
                             message_id=int(payload["telegram_message_id"]),
-                            caption=caption,parse_mode="HTML")
+                            caption=caption,parse_mode="HTML",
+                            reply_markup=keyboard)
 
 
 def group_clip_mark_task_not_found(task_id, checker_message_id=None):
@@ -5013,9 +5023,9 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         # creates/returns a valid link for the same order reference.
         payment_url = group_clip_create_payment_link(
             user_id,order_id,amount,f"{movie_title} ({movie_year})")
-        group_clip_delete_user_submission(payload)
         payment_message = group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_year,payment_url,
                                         payload=payload,selected_items=group_clip_fetch_items_for_group_keys([existing.get("group_key")]) if existing.get("group_key") else [])
+        group_clip_delete_user_submission(payload)
         conn = get_all_chat_db_conn()
         cur = None
         try:
@@ -5110,8 +5120,6 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     group_clip_debug("An kirkiri order cikin nasara",task_id,
                      {"order_id":order_id,"amount":amount,"selected_items_count":len(selected_items)})
 
-    group_clip_delete_user_submission(payload)
-
     group_clip_debug("Ana tura bidiyo zuwa Telegram Movie Checker",task_id,
                      {"checker_chat_id":MOVIE_CHECKER,"order_id":order_id})
     checker_message = group_clip_send_checker_pending(payload,order_id,movie_title,movie_year)
@@ -5128,6 +5136,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
                      {"user_id":user_id,"order_id":order_id})
     payment_message = group_clip_send_payment_to_user(
         user_id,order_id,amount,movie_title,movie_year,payment_url,payload=payload,selected_items=selected_items)
+    group_clip_delete_user_submission(payload)
     group_clip_debug("An aika sakon Pay Now ga user",task_id,
                      {"user_id":user_id,"telegram_message_id":payment_message.message_id})
 
@@ -5539,6 +5548,8 @@ def group_clip_change_movie_callback(call):
         and int(message.chat.id) == int(MOVIE_CHECKER)
         and message.from_user
         and not message.from_user.is_bot
+        and int(message.from_user.id) in _CHANGE_MOVIE_SESSIONS
+        and int(message.from_user.id) not in _AI_REVIEW_SESSIONS
     )
 )
 def group_clip_change_movie_receive_file(message):
@@ -6035,6 +6046,13 @@ def handle_ai_order_payment(
             order_id=order_id,
             group_key=group_key
         )
+
+        # New Movie Checker uploads are stored against this exact task/order.
+        # Use them only when the normal items lookup returned no files.
+        if not delivery_items:
+            delivery_items = ai_order_fetch_manual_review_delivery_items(
+                order_id=order_id
+            )
 
         if not delivery_items:
             return False
@@ -6766,6 +6784,78 @@ def ai_order_fetch_delivery_items(order_id, group_key):
             "group_key": original.get("group_key")
         })
 
+    return delivery_items
+
+
+def ai_order_fetch_manual_review_delivery_items(order_id):
+    """
+    Fallback only for files supplied through Movie Checker.
+    The task payload is selected by the exact bot_order.id -> task_id relation.
+    No title-wide or user-wide search is performed.
+    """
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT o.selected_movie_title, o.task_id, t.payload
+            FROM bot_order o
+            JOIN tasks t ON t.task_id=o.task_id
+            WHERE o.id=%s
+            LIMIT 1
+        """, (str(order_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    if not row:
+        return []
+
+    task_payload = group_clip_json_dict(row.get("payload"))
+    if task_payload.get("manual_review_source") != "operator_files":
+        return []
+
+    saved_files = task_payload.get("manual_review_files")
+    if not isinstance(saved_files, list) or not saved_files:
+        return []
+
+    title = str(
+        row.get("selected_movie_title")
+        or task_payload.get("manual_review_title")
+        or ""
+    ).strip()
+    if not title:
+        return []
+
+    delivery_items = []
+    for index, saved in enumerate(saved_files, start=1):
+        if not isinstance(saved, dict):
+            continue
+        file_id = str(saved.get("file_id") or "").strip()
+        if not file_id:
+            continue
+        file_name = str(saved.get("file_name") or "").strip()
+        file_type = str(saved.get("file_type") or "").strip().lower()
+        if file_type == "video" and not re.search(
+            r"\.(mp4|mkv|mov|avi|webm|m4v)$", file_name, re.I
+        ):
+            file_name = file_name or f"movie_{index}.mp4"
+            if not re.search(r"\.(mp4|mkv|mov|avi|webm|m4v)$", file_name, re.I):
+                file_name += ".mp4"
+        delivery_items.append({
+            "item_id": index,
+            "file_id": file_id,
+            "title": title,
+            "file_name": file_name,
+            "group_key": f"manual_review:{row.get('task_id')}"
+        })
+
+    logging.info(
+        "AI MANUAL REVIEW DELIVERY FALLBACK order=%s task=%s files=%s",
+        order_id, row.get("task_id"), len(delivery_items)
+    )
     return delivery_items
 
 
@@ -7507,10 +7597,705 @@ def bot1_clip_video_receiver(message):
         return
 
 
+
+
+# ============================================================
+# 23. AI MOVIE CHECKER — MANUAL REVIEW (INDEPENDENT FROM CHANGE MOVIE)
+# ============================================================
+
+def group_clip_ai_review_keyboard(task_id, confirm=False):
+    keyboard = types.InlineKeyboardMarkup()
+    if confirm:
+        keyboard.row(
+            types.InlineKeyboardButton("Eh ✅", callback_data=f"aireview_confirm:{task_id}"),
+            types.InlineKeyboardButton("Soke ❌", callback_data=f"aireview_cancel:{task_id}")
+        )
+    return keyboard
+
+
+def group_clip_ai_review_release(task_id, operator_id):
+    with _AI_REVIEW_LOCK:
+        if _AI_REVIEW_TASK_LOCKS.get(str(task_id)) == int(operator_id):
+            _AI_REVIEW_TASK_LOCKS.pop(str(task_id), None)
+        session = _AI_REVIEW_SESSIONS.get(int(operator_id))
+        if session and str(session.get("task_id")) == str(task_id):
+            _AI_REVIEW_SESSIONS.pop(int(operator_id), None)
+
+
+def group_clip_ai_review_get_task(task_id, checker_message):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT task_id, user_id, payload
+            FROM tasks
+            WHERE task_id=%s
+            LIMIT 1
+        """, (str(task_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    if not row:
+        return None, None
+
+    payload = group_clip_json_dict(row.get("payload"))
+    if not payload.get("movie_not_found"):
+        return None, None
+
+    if int(payload.get("checker_chat_id") or 0) != int(MOVIE_CHECKER):
+        return None, None
+
+    if int(payload.get("checker_message_id") or 0) != int(checker_message.message_id):
+        return None, None
+
+    if payload.get("manual_review_done") or payload.get("movie_order_created"):
+        return None, None
+
+    return row, payload
+
+
+def group_clip_ai_review_update_task(task_id, values):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps(values), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def group_clip_ai_review_find_items_by_title(movie_title):
+    """
+    Search Movie DB items.title directly.
+    Only normalized exact title matches are accepted; distinct group_keys
+    are treated as ambiguous instead of guessing between movies.
+    """
+    requested_key = group_clip_title_match_key(movie_title)
+    if not requested_key:
+        return None, "not_found"
+
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT id,title,price,file_id,group_key
+            FROM items
+            WHERE title ILIKE %s
+            ORDER BY id ASC
+            LIMIT 300
+        """, (f"%{str(movie_title).strip()}%",))
+        candidates = cur.fetchall()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    exact = [
+        item for item in candidates
+        if group_clip_title_match_key(item.get("title")) == requested_key
+    ]
+    group_keys = {
+        str(item.get("group_key"))
+        for item in exact
+        if item.get("group_key")
+    }
+
+    if not exact or not group_keys:
+        return None, "not_found"
+
+    if len(group_keys) != 1:
+        return None, "ambiguous"
+
+    selected_key = next(iter(group_keys))
+    selected_items = group_clip_fetch_items_for_group_keys([selected_key])
+    selected_items = sorted(selected_items, key=lambda item: int(item["id"]))
+    selected_items = [item for item in selected_items if item.get("file_id")]
+
+    if not selected_items:
+        return None, "no_files"
+
+    price = int(selected_items[0].get("price") or 0)
+    if price <= 0:
+        return None, "invalid_price"
+
+    return {
+        "group_key": selected_key,
+        "items": selected_items,
+        "price": price
+    }, "matched"
+
+
+def group_clip_ai_review_create_order(
+    task_id,
+    payload,
+    movie_title,
+    amount,
+    source,
+    selected_items=None,
+    uploaded_files=None
+):
+    """
+    Create one order for this exact review task.
+    Existing Movie DB items are read-only. Operator uploads are stored in
+    tasks.payload and are later retrieved by exact order_id -> task_id.
+    """
+    selected_items = list(selected_items or [])
+    uploaded_files = list(uploaded_files or [])
+    user_id = int(payload["user_id"])
+    amount = int(amount)
+    if amount <= 0:
+        raise ValueError("Farashin fim bai dace ba.")
+
+    if source == "items_title":
+        if not selected_items:
+            raise ValueError("Ba a samu files a items ba.")
+        group_key = str(selected_items[0].get("group_key") or "")
+        item_id = int(selected_items[0]["id"])
+        if not group_key:
+            raise ValueError("group_key na fim bai samu ba.")
+    elif source == "operator_files":
+        if not uploaded_files:
+            raise ValueError("Ba a samu video/file daga operator ba.")
+        group_key = f"manual_review:{task_id}"
+        item_id = None
+    else:
+        raise ValueError("Manual review source bai dace ba.")
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id,amount
+            FROM bot_order
+            WHERE task_id=%s AND type='AI order'
+            ORDER BY created_at DESC
+            LIMIT 1
+        """, (str(task_id),))
+        existing = cur.fetchone()
+
+        if existing:
+            order_id = str(existing[0])
+            saved_amount = int(existing[1] or amount)
+        else:
+            order_id = str(uuid.uuid4())
+            saved_amount = amount
+            cur.execute("""
+                INSERT INTO bot_order (
+                    id,user_id,movie_id,item_id,amount,paid,pay_ref,type,
+                    task_id,group_key,selected_movie_title,selected_movie_year,
+                    checker_chat_id,checker_message_id
+                )
+                VALUES (%s,%s,NULL,%s,%s,0,NULL,'AI order',%s,%s,%s,%s,%s,%s)
+            """, (
+                order_id, user_id, item_id, amount, str(task_id), group_key,
+                str(movie_title).strip(), 0, int(MOVIE_CHECKER),
+                int(payload["checker_message_id"])
+            ))
+
+        if source == "items_title":
+            for item in selected_items:
+                cur.execute("""
+                    INSERT INTO bot_order_items(order_id,item_id,file_id,price)
+                    VALUES(%s,%s,%s,%s)
+                    ON CONFLICT(order_id,item_id) DO NOTHING
+                """, (
+                    order_id, int(item["id"]), item["file_id"],
+                    int(item.get("price") or saved_amount)
+                ))
+
+        task_values = {
+            "movie_order_created": True,
+            "bot1_delivered": True,
+            "bot_order_id": order_id,
+            "manual_review_done": True,
+            "manual_review_source": source,
+            "manual_review_title": str(movie_title).strip(),
+            "manual_review_price": int(saved_amount),
+            "selected_movie_title": str(movie_title).strip(),
+            "selected_group_key": group_key,
+            "checker_chat_id": int(MOVIE_CHECKER),
+            "checker_message_id": int(payload["checker_message_id"])
+        }
+        if source == "operator_files":
+            task_values["manual_review_files"] = uploaded_files
+
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps(task_values), str(task_id)))
+        conn.commit()
+        return order_id, saved_amount, group_key
+    except Exception:
+        conn.rollback()
+        logging.exception("AI MANUAL REVIEW ORDER CREATION FAILED task=%s", task_id)
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
+                                      source, selected_items=None, uploaded_files=None):
+    task_id = str(session["task_id"])
+    payload = dict(session["payload"])
+    user_id = int(payload["user_id"])
+
+    order_id, amount, group_key = group_clip_ai_review_create_order(
+        task_id=task_id,
+        payload=payload,
+        movie_title=movie_title,
+        amount=amount,
+        source=source,
+        selected_items=selected_items,
+        uploaded_files=uploaded_files
+    )
+
+    payment_url = group_clip_create_payment_link(
+        user_id, order_id, amount, str(movie_title)
+    )
+
+    payment_items = selected_items or [
+        {"title": str(movie_title), "file_id": item.get("file_id"),
+         "file_name": item.get("file_name") or ""}
+        for item in (uploaded_files or [])
+    ]
+
+    # Send the replacement clip with Pay buttons before deleting the user's
+    # original video and the old "we are checking" acknowledgement.
+    payment_message = group_clip_send_payment_to_user(
+        user_id=user_id,
+        order_id=order_id,
+        amount=amount,
+        movie_title=movie_title,
+        movie_year=0,
+        payment_url=payment_url,
+        payload=payload,
+        selected_items=payment_items
+    )
+
+    group_clip_ai_review_update_task(task_id, {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": order_id,
+        "order_message_chat_id": int(user_id),
+        "order_message_id": int(payment_message.message_id),
+        "manual_review_payment_sent": True
+    })
+
+    group_clip_delete_user_submission(payload)
+
+    try:
+        bot.edit_message_caption(
+            chat_id=int(MOVIE_CHECKER),
+            message_id=int(payload["checker_message_id"]),
+            caption=(
+                "<b>🎬 AI MOVIE ORDER — PENDING PAYMENT</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>User ID:</b> <code>{user_id}</code>\n"
+                f"<b>Movie:</b> {group_clip_safe(movie_title)}\n"
+                f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+                f"<b>Amount:</b> ₦{int(amount):,}\n"
+                "<b>Status:</b> ⏳ PENDING PAYMENT"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("AI MANUAL REVIEW CHECKER MESSAGE UPDATE FAILED task=%s", task_id)
+        # Even if editing the caption fails, always try to remove the old
+        # Akwai/Babu buttons so nobody can start the same review again.
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=int(MOVIE_CHECKER),
+                message_id=int(payload["checker_message_id"]),
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("AI MANUAL REVIEW BUTTON REMOVAL FAILED task=%s", task_id)
+
+    group_clip_ai_review_release(task_id, operator_id)
+    bot.send_message(
+        MOVIE_CHECKER,
+        "✅ An kirkiri order kuma an aika Pay Now ga user.\n"
+        f"🎬 {movie_title}\n💰 ₦{int(amount):,}\n"
+        f"🆔 {order_id}"
+    )
+    logging.info(
+        "AI MANUAL REVIEW ORDER SENT task=%s order=%s source=%s",
+        task_id, order_id, source
+    )
+
+
+def group_clip_ai_review_start_callback(call, decision):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "Wannan button din na MOVIE_CHECKER ne kawai.", show_alert=True)
+        return
+    if not call.from_user or call.from_user.is_bot:
+        bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
+        return
+
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    row, payload = group_clip_ai_review_get_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan review din ya riga ya kare ko ba daidai ba ne.", show_alert=True)
+        return
+
+    with _AI_REVIEW_LOCK:
+        current_owner = _AI_REVIEW_TASK_LOCKS.get(task_id)
+        if current_owner is not None:
+            bot.answer_callback_query(call.id, "Wani ya riga ya fara aikin wannan bidiyon.", show_alert=True)
+            return
+        if operator_id in _AI_REVIEW_SESSIONS:
+            bot.answer_callback_query(call.id, "Kana da wani AI Movie Review da kake yi. Ka gama ko ka soke tukuna.", show_alert=True)
+            return
+        _AI_REVIEW_TASK_LOCKS[task_id] = operator_id
+
+        if decision == "yes":
+            _AI_REVIEW_SESSIONS[operator_id] = {
+                "task_id": task_id,
+                "user_id": int(row["user_id"]),
+                "payload": payload,
+                "stage": "awaiting_input",
+                "files": []
+            }
+
+    if decision == "no":
+        try:
+            sent = group_clip_send_not_found_to_user(payload)
+            group_clip_ai_review_update_task(task_id, {
+                "manual_review_done": True,
+                "manual_review_outcome": "not_available",
+                "manual_review_user_message_id": int(sent.message_id)
+            })
+            try:
+                bot.edit_message_caption(
+                    chat_id=int(MOVIE_CHECKER),
+                    message_id=int(call.message.message_id),
+                    caption=(
+                        "<b>🔎 AI MOVIE — ADMIN REVIEW</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<b>User ID:</b> <code>{int(row['user_id'])}</code>\n"
+                        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+                        "<b>Status:</b> ❌ NOT AVAILABLE"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=None
+                )
+            except Exception:
+                logging.exception("AI REVIEW NOT-AVAILABLE CHECKER UPDATE FAILED")
+                # Fallback: remove the decision buttons even if caption edit fails.
+                try:
+                    bot.edit_message_reply_markup(
+                        chat_id=int(MOVIE_CHECKER),
+                        message_id=int(call.message.message_id),
+                        reply_markup=None
+                    )
+                except Exception:
+                    logging.exception("AI REVIEW NOT-AVAILABLE BUTTON REMOVAL FAILED")
+            bot.answer_callback_query(call.id, "An aika sakon rashin samuwar fim ga user.")
+        except Exception:
+            logging.exception("AI REVIEW NOT-AVAILABLE RESPONSE FAILED task=%s", task_id)
+            group_clip_ai_review_release(task_id, operator_id)
+            bot.answer_callback_query(call.id, "An kasa aika bidiyon ga user. Ka sake gwadawa.", show_alert=True)
+            return
+
+        group_clip_ai_review_release(task_id, operator_id)
+        return
+
+    bot.answer_callback_query(call.id, "An bude maka aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "🎬 <b>AI MOVIE REVIEW SESSION</b>\n\n"
+        "Ka turo daya daga cikin wadannan:\n"
+        "1. Sunan fim kawai, idan yana cikin items.\n"
+        "2. Video/File idan ba ka same shi a items ba.\n\n"
+        "Idan sunan ya rikice ko bai samu ba, zan bukaci ka turo Video/File.\n"
+        f"🆔 Task: <code>{group_clip_safe(task_id)}</code>\n"
+        f"👤 Mai aiki: {group_clip_safe(group_clip_user_name(call.from_user))}",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_yes:"))
+)
+def group_clip_ai_review_yes_callback(call):
+    try:
+        group_clip_ai_review_start_callback(call, "yes")
+    except Exception:
+        logging.exception("AI REVIEW YES CALLBACK FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala wajen bude aikin.", show_alert=True)
+        except Exception:
+            pass
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_no:"))
+)
+def group_clip_ai_review_no_callback(call):
+    try:
+        group_clip_ai_review_start_callback(call, "no")
+    except Exception:
+        logging.exception("AI REVIEW NO CALLBACK FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala wajen aiwatar da bukatar.", show_alert=True)
+        except Exception:
+            pass
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda message: bool(
+        message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _AI_REVIEW_SESSIONS
+    )
+)
+def group_clip_ai_review_receive_file(message):
+    operator_id = int(message.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session or session.get("stage") not in ("awaiting_input", "collecting_files"):
+            return
+
+        if message.video:
+            file_id = message.video.file_id
+            file_name = getattr(message.video, "file_name", None) or "movie_video.mp4"
+            file_type = "video"
+        elif message.document:
+            file_id = message.document.file_id
+            file_name = message.document.file_name or "movie_file"
+            mime_type = (message.document.mime_type or "").lower()
+            file_type = "video" if mime_type.startswith("video/") else "document"
+        else:
+            return
+
+        session["files"].append({
+            "file_id": str(file_id),
+            "file_name": str(file_name),
+            "file_type": file_type,
+            "checker_message_id": int(message.message_id)
+        })
+        session["stage"] = "collecting_files"
+        task_id = str(session["task_id"])
+        file_count = len(session["files"])
+
+    bot.send_message(
+        MOVIE_CHECKER,
+        f"📥 An karɓi file na {file_count}.\n"
+        "Za ka iya ci gaba da turo sauran files.\n\n"
+        "Idan ka gama, danna <b>Eh</b>. Idan ka fasa, danna <b>Soke</b>.",
+        parse_mode="HTML",
+        reply_markup=group_clip_ai_review_keyboard(task_id, confirm=True)
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_confirm:"))
+)
+def group_clip_ai_review_confirm_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if (
+            not session
+            or str(session.get("task_id")) != task_id
+            or _AI_REVIEW_TASK_LOCKS.get(task_id) != operator_id
+            or not session.get("files")
+            or session.get("stage") != "collecting_files"
+        ):
+            bot.answer_callback_query(call.id, "Wannan session ba naka ba ne ko ba ka turo file ba.", show_alert=True)
+            return
+        session["stage"] = "awaiting_title_price"
+
+    bot.answer_callback_query(call.id, "An tabbatar da files din.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "📝 Yanzu ka turo sunan fim da farashi a layi biyu:\n\n"
+        "<code>GARIN MATSAFA SULTAN\n200</code>\n\n"
+        "Layin farko = Title\nLayin biyu = Price",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_cancel:"))
+)
+def group_clip_ai_review_cancel_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if (
+            not session
+            or str(session.get("task_id")) != task_id
+            or _AI_REVIEW_TASK_LOCKS.get(task_id) != operator_id
+        ):
+            bot.answer_callback_query(call.id, "Wannan session ba naka ba ne.", show_alert=True)
+            return
+    group_clip_ai_review_release(task_id, operator_id)
+    bot.answer_callback_query(call.id, "An soke aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "❌ An soke wannan AI Movie Review.\n"
+        "Ba a kirkiri order ko payment ba. Yanzu wani zai iya danna button din daga farko."
+    )
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: bool(
+        message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _AI_REVIEW_SESSIONS
+    )
+)
+def group_clip_ai_review_receive_text(message):
+    operator_id = int(message.from_user.id)
+    text_value = (message.text or "").strip()
+
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session:
+            return
+        stage = session.get("stage")
+        active_task_id = str(session.get("task_id"))
+
+    if text_value.casefold() in ("soke", "cancel", "/cancel"):
+        group_clip_ai_review_release(active_task_id, operator_id)
+        bot.reply_to(
+            message,
+            "❌ An soke aikin. Ba a kirkiri order ko payment ba; wani zai iya danna button din."
+        )
+        return
+
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session:
+            return
+        stage = session.get("stage")
+        task_id = str(session.get("task_id"))
+        session_copy = dict(session)
+        session_copy["payload"] = dict(session.get("payload") or {})
+        session_copy["files"] = list(session.get("files") or [])
+
+    if stage == "awaiting_input":
+        selected, reason = group_clip_ai_review_find_items_by_title(text_value)
+        if reason == "matched":
+            try:
+                group_clip_ai_review_finish_order(
+                    operator_id=operator_id,
+                    session=session_copy,
+                    movie_title=selected["items"][0].get("title") or text_value,
+                    amount=selected["price"],
+                    source="items_title",
+                    selected_items=selected["items"]
+                )
+            except Exception:
+                logging.exception("AI REVIEW ITEMS-TITLE ORDER FAILED task=%s", task_id)
+                bot.reply_to(
+                    message,
+                    "❌ An samu matsala wajen kirkirar order ko payment. "
+                    "Ba a goge tsohon bidiyon user ba. Ka sake tura sunan fim ko ka turo file."
+                )
+            return
+
+        if reason == "ambiguous":
+            reply = (
+                "⚠️ Wannan sunan yana da fina-finai fiye da daya a items.\n"
+                "Ba zan zabi daya da kaina ba. Ka turo Video/File din fim din."
+            )
+        elif reason == "no_files":
+            reply = (
+                "Ba a samu file mai aiki a wannan sunan cikin items ba.\n"
+                "Ka turo Video/File din fim din."
+            )
+        elif reason == "invalid_price":
+            reply = (
+                "Farashin fim din da ke items bai dace ba.\n"
+                "Ka turo Video/File din fim din."
+            )
+        else:
+            reply = (
+                "Ban samu wannan title din a items ba.\n"
+                "Ka turo Video/File din fim din domin mu ci gaba."
+            )
+        bot.reply_to(message, reply)
+        return
+
+    if stage == "awaiting_title_price":
+        parts = [part.strip() for part in text_value.splitlines() if part.strip()]
+        if len(parts) != 2:
+            bot.reply_to(
+                message,
+                "❌ Tsarin bai dace ba. Ka turo title a layin farko, price a layin biyu.\n\n"
+                "<code>GARIN MATSAFA SULTAN\n200</code>",
+                parse_mode="HTML"
+            )
+            return
+
+        movie_title = parts[0]
+        price_text = re.sub(r"[₦,\s]", "", parts[1])
+        if not movie_title or not price_text.isdigit() or int(price_text) <= 0:
+            bot.reply_to(
+                message,
+                "❌ Title ko price bai dace ba. Ka sake turo shi a layi biyu."
+            )
+            return
+
+        try:
+            group_clip_ai_review_finish_order(
+                operator_id=operator_id,
+                session=session_copy,
+                movie_title=movie_title,
+                amount=int(price_text),
+                source="operator_files",
+                uploaded_files=session_copy["files"]
+            )
+        except Exception:
+            logging.exception("AI REVIEW UPLOADED-FILES ORDER FAILED task=%s", task_id)
+            bot.reply_to(
+                message,
+                "❌ An samu matsala wajen kirkirar order ko payment. "
+                "Ba a goge tsohon bidiyon user ba. Ka sake turo title da price a layi biyu."
+            )
+        return
+
+
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
-
 
 
 
@@ -12634,7 +13419,7 @@ You want buy this movie
 💵PRICE: ₦{total}
 ━━━━━━━━━━━━━━━━━━
  Danna Pay now da ke ƙasa don biya nan take.
-Click pay now👇""",
+Click pay now??""",
         reply_markup=kb
     )
 
