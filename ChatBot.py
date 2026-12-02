@@ -4069,6 +4069,8 @@ def movies_name_channel_handler(m):
 # ============================================================
 
 
+
+
 # ============================================================
 # AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
 # Uses the existing bot and existing database connection functions.
@@ -4438,8 +4440,10 @@ def group_clip_create_task(message, video_info, ack_message,
             "first_name": user.first_name,
             "last_name": user.last_name,
             "user_id": user.id,
+            "user_video_chat_id": int(message.chat.id),
+            "user_video_message_id": int(message.message_id),
             "ack_chat_id": user.id,
-            "ack_message_id": ack_message.message_id,
+            "ack_message_id": int(ack_message.message_id),
             "bot1_delivered": False,
             "movie_order_created": False
         }
@@ -4861,7 +4865,29 @@ def group_clip_view_pending_orders(call):
 
 
 
+def group_clip_delete_user_submission(payload):
+    """Delete the customer's original DM video and its acknowledgement."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload.get("user_id") or 0)
+    video_chat_id = int(payload.get("user_video_chat_id") or user_id)
+    video_message_id = payload.get("user_video_message_id")
+    ack_chat_id = int(payload.get("ack_chat_id") or user_id)
+    ack_message_id = payload.get("ack_message_id")
+
+    if video_message_id:
+        try:
+            bot.delete_message(video_chat_id, int(video_message_id))
+        except Exception:
+            logging.exception("FAILED TO DELETE CUSTOMER ORIGINAL VIDEO")
+    if ack_message_id:
+        try:
+            bot.delete_message(ack_chat_id, int(ack_message_id))
+        except Exception:
+            logging.exception("FAILED TO DELETE CUSTOMER VIDEO ACKNOWLEDGEMENT")
+
+
 def group_clip_send_not_found_to_user(payload):
+    payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
         "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
@@ -4869,18 +4895,8 @@ def group_clip_send_not_found_to_user(payload):
         "idan akwai fim din zan sanar da kai.</b>\n\n"
         "<b>Mun gode sosai 🙏</b>"
     )
-    ack_chat_id = int(payload.get("ack_chat_id") or user_id)
-    ack_message_id = payload.get("ack_message_id")
-    try:
-        if ack_message_id:
-            bot.edit_message_caption(chat_id=ack_chat_id, message_id=int(ack_message_id),
-                                     caption=caption, parse_mode="HTML")
-            return
-    except Exception:
-        logging.exception("NOT-FOUND ACK CAPTION EDIT FAILED")
-    bot.copy_message(chat_id=user_id,from_chat_id=int(payload["telegram_chat_id"]),
-                     message_id=int(payload["telegram_message_id"]),
-                     caption=caption,parse_mode="HTML")
+    group_clip_delete_user_submission(payload)
+    return bot.send_message(user_id, caption, parse_mode="HTML")
 
 
 def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_id):
@@ -4978,6 +4994,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         # creates/returns a valid link for the same order reference.
         payment_url = group_clip_create_payment_link(
             user_id,order_id,amount,f"{movie_title} ({movie_year})")
+        group_clip_delete_user_submission(payload)
         payment_message = group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_year,payment_url,
                                         payload=payload,selected_items=group_clip_fetch_items_for_group_keys([existing.get("group_key")]) if existing.get("group_key") else [])
         conn = get_all_chat_db_conn()
@@ -5074,12 +5091,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     group_clip_debug("An kirkiri order cikin nasara",task_id,
                      {"order_id":order_id,"amount":amount,"selected_items_count":len(selected_items)})
 
-    try:
-        if payload.get("ack_message_id"):
-            bot.delete_message(chat_id=int(payload.get("ack_chat_id") or user_id),
-                               message_id=int(payload["ack_message_id"]))
-    except Exception:
-        logging.exception("FAILED TO DELETE OLD INA BINCIKAWA MESSAGE task=%s",task_id)
+    group_clip_delete_user_submission(payload)
 
     group_clip_debug("Ana tura bidiyo zuwa Telegram Movie Checker",task_id,
                      {"checker_chat_id":MOVIE_CHECKER,"order_id":order_id})
@@ -7403,9 +7415,10 @@ def bot1_clip_video_receiver(message):
 
         ack_message = bot.send_message(
             message.chat.id,
-            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\\n\\n"
+            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
             "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_to_message_id=message.message_id
         )
 
         task_id = group_clip_create_task(
@@ -7431,35 +7444,39 @@ def bot1_clip_video_receiver(message):
         # Preserve the existing pending-order limit behavior.
         try:
             if group_clip_pending_count(message.from_user.id) >= 10:
+                group_clip_send_pending_block(message, task_id)
+                try:
+                    bot.delete_message(message.chat.id, message.message_id)
+                except Exception:
+                    logging.exception("PENDING LIMIT ORIGINAL VIDEO DELETE FAILED")
                 try:
                     bot.delete_message(message.chat.id, ack_message.message_id)
                 except Exception:
                     logging.exception("PENDING LIMIT ACK DELETE FAILED")
-                group_clip_send_pending_block(message, task_id)
                 return
         except Exception:
             logging.exception("PENDING ORDER LIMIT CHECK FAILED")
 
     except Exception as error:
         logging.exception("PRIVATE VIDEO -> GROUP 1 -> TASK FLOW FAILED")
+        # Remove the submitted video and its temporary acknowledgement before
+        # displaying the final failure notice.
+        try:
+            bot.delete_message(message.chat.id, message.message_id)
+        except Exception:
+            logging.exception("PRIVATE VIDEO FAILURE ORIGINAL DELETE FAILED")
         if ack_message:
             try:
-                bot.edit_message_text(
-                    "<b>Yi hakuri, an samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima.</b>",
-                    chat_id=message.chat.id,
-                    message_id=ack_message.message_id,
-                    parse_mode="HTML"
-                )
+                bot.delete_message(message.chat.id, ack_message.message_id)
             except Exception:
-                logging.exception("PRIVATE VIDEO FAILURE ACK EDIT FAILED")
-        else:
-            try:
-                bot.send_message(
-                    message.chat.id,
-                    "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
-                )
-            except Exception:
-                logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
+                logging.exception("PRIVATE VIDEO FAILURE ACK DELETE FAILED")
+        try:
+            bot.send_message(
+                message.chat.id,
+                "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
+            )
+        except Exception:
+            logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
 
         # Remove the relay copy if task creation failed, to avoid orphaned clips.
         if copied is not None:
@@ -7474,10 +7491,6 @@ def bot1_clip_video_receiver(message):
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
-
-
-
-
 
 
 
