@@ -4069,8 +4069,6 @@ def movies_name_channel_handler(m):
 # ============================================================
 
 
-
-
 # ============================================================
 # AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
 # Uses the existing bot and existing database connection functions.
@@ -4394,17 +4392,27 @@ def group_clip_private_message_failed(message):
 # ============================================================
 # 9. TASK CREATION — ALL CHAT DB
 # ============================================================
-def group_clip_create_task(message, video_info, ack_message):
+def group_clip_create_task(message, video_info, ack_message,
+                           source_chat_id=None, source_message_id=None):
+    """
+    Create the AI task using the original private-chat user identity,
+    while storing the copied message IDs from CLIP_CHANNEL_VIDEO.
+    """
     user = message.from_user
+    source_chat_id = int(source_chat_id if source_chat_id is not None else message.chat.id)
+    source_message_id = int(source_message_id if source_message_id is not None else message.message_id)
     conn = get_all_chat_db_conn()
     cur = None
     try:
         cur = conn.cursor()
-        cur.execute("SELECT id FROM chat_messages WHERE telegram_chat_id=%s AND telegram_message_id=%s LIMIT 1",
-                    (message.chat.id, message.message_id))
+        cur.execute(
+            "SELECT id FROM chat_messages WHERE telegram_chat_id=%s AND telegram_message_id=%s LIMIT 1",
+            (source_chat_id, source_message_id)
+        )
         if cur.fetchone():
             conn.rollback()
             return None
+
         cur.execute("""
             INSERT INTO customers (user_id, username, first_name, last_name,
                 first_seen_at, last_interaction_at, total_messages, updated_at)
@@ -4414,37 +4422,51 @@ def group_clip_create_task(message, video_info, ack_message):
                 last_name=EXCLUDED.last_name, last_interaction_at=NOW(),
                 total_messages=customers.total_messages+1, updated_at=NOW()
         """, (user.id, user.username, user.first_name, user.last_name))
+
         payload = {
-            "source":"telegram_group", "telegram_chat_id":message.chat.id,
-            "telegram_message_id":message.message_id, "file_id_bot1":video_info["file_id"],
-            "file_unique_id":video_info["file_unique_id"], "file_size":video_info["file_size"],
-            "file_name":video_info["file_name"], "mime_type":video_info["mime_type"],
-            "file_type":video_info["file_type"], "caption":message.caption or "",
-            "username":user.username, "first_name":user.first_name, "last_name":user.last_name,
-            "user_id":user.id, "ack_chat_id":user.id, "ack_message_id":ack_message.message_id,
-            "bot1_delivered":False, "movie_order_created":False}
+            "source": "telegram_group",
+            "telegram_chat_id": source_chat_id,
+            "telegram_message_id": source_message_id,
+            "file_id_bot1": video_info["file_id"],
+            "file_unique_id": video_info["file_unique_id"],
+            "file_size": video_info["file_size"],
+            "file_name": video_info["file_name"],
+            "mime_type": video_info["mime_type"],
+            "file_type": video_info["file_type"],
+            "caption": message.caption or "",
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "user_id": user.id,
+            "ack_chat_id": user.id,
+            "ack_message_id": ack_message.message_id,
+            "bot1_delivered": False,
+            "movie_order_created": False
+        }
         cur.execute("""
             INSERT INTO tasks (user_id,task_type,status,priority,payload)
             VALUES (%s,'movie_identification','pending',5,%s::jsonb) RETURNING task_id
         """, (user.id, json.dumps(payload)))
         task_id = cur.fetchone()[0]
+
         cur.execute("""
             INSERT INTO chat_messages (user_id,task_id,telegram_chat_id,telegram_message_id,
                 direction,sender_type,message_type,content,file_id,file_unique_id,file_name,
                 mime_type,file_size,language_code)
             VALUES (%s,%s,%s,%s,'incoming','user','video',%s,%s,%s,%s,%s,%s,%s)
-        """, (user.id,task_id,message.chat.id,message.message_id,message.caption or "",
-              video_info["file_id"],video_info["file_unique_id"],video_info["file_name"],
-              video_info["mime_type"],video_info["file_size"],getattr(user,"language_code",None)))
+        """, (user.id, task_id, source_chat_id, source_message_id, message.caption or "",
+              video_info["file_id"], video_info["file_unique_id"], video_info["file_name"],
+              video_info["mime_type"], video_info["file_size"], getattr(user, "language_code", None)))
         conn.commit()
-        logging.info("GROUP VIDEO TASK CREATED: %s", task_id)
+        logging.info("PRIVATE VIDEO TASK CREATED: %s", task_id)
         return str(task_id)
     except Exception:
         conn.rollback()
-        logging.exception("GROUP VIDEO TASK CREATION FAILED")
+        logging.exception("PRIVATE VIDEO TASK CREATION FAILED")
         raise
     finally:
-        if cur: cur.close()
+        if cur:
+            cur.close()
         conn.close()
 
 
@@ -5229,7 +5251,7 @@ def group_clip_mark_ai_order_paid(order_id,verified_reference=None):
 # 22. MAIN GROUP VIDEO RECEIVER — ORIGINAL FLOW PRESERVED
 # ============================================================
 @bot.message_handler(content_types=["video","document"],
-                     func=lambda message: group_clip_is_valid(message))
+                     func=lambda message: False)
 def bot1_group_video_receiver(message):
     try:
         video_info = group_clip_get_video(message)
@@ -7336,99 +7358,132 @@ def clip_send_group_button(message):
     func=lambda message: clip_is_private_user(message)
 )
 def bot1_clip_video_receiver(message):
-
-    # --------------------------------------------------------
-    # 1. ACCEPT VIDEO ONLY
-    # --------------------------------------------------------
-
-    video_info = clip_get_video_info(message)
-
+    """
+    Private-only flow:
+    user DM -> Bot 1 copies video to CLIP_CHANNEL_VIDEO -> save copied
+    group message IDs in All Chat DB -> Bot 2 processes that group message.
+    """
+    video_info = group_clip_get_video(message)
     if not video_info:
         return
 
-    # --------------------------------------------------------
-    # 2. CHECK VIDEO SIZE
-    # --------------------------------------------------------
-
     if video_info["file_size"] <= 0:
-
-        bot.reply_to(
-            message,
-            "❌ Ba a iya karanta girman bidiyon ba."
-        )
-
+        bot.reply_to(message, "❌ Ba a iya karanta girman bidiyon ba.")
         return
 
     if video_info["file_size"] > CLIP_MAX_SIZE:
-
         bot.reply_to(
             message,
-            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\n\n"
-            "Rage bidiyon ka turo minti kadan daga ciki😊\n\n"
-            "Sorry, the video you sent is larger than my 50MB limit.😔\n\n"
+            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\\n\\n"
+            "Rage bidiyon ka turo minti kadan daga ciki😊\\n\\n"
+            "Sorry, the video you sent is larger than my 50MB limit.😔\\n\\n"
             "Please trim it to a shorter clip and send it again.😊"
         )
-
         return
 
-    # --------------------------------------------------------
-    # 3. CHECK CAPTION FOR ADULT CONTENT
-    # --------------------------------------------------------
-
-    caption = message.caption or ""
-
-    if clip_is_adult_caption(caption):
-
+    if group_clip_is_adult_caption(message.caption or ""):
         try:
-
-            clip_send_adult_report(
-                message,
-                video_info
-            )
-
+            # Report directly from the user's private message.
+            clip_send_adult_report(message, video_info)
         except Exception:
-
-            logging.exception(
-                "CLIP ADULT REPORT FAILED"
-            )
-
-        clip_reply_adult_content(
-            message
-        )
-
+            logging.exception("PRIVATE ADULT VIDEO REPORT FAILED")
+        clip_reply_adult_content(message)
         return
 
-    # --------------------------------------------------------
-    # 4. GET GROUP INVITE AND SEND BUTTON
-    # --------------------------------------------------------
-
+    copied = None
+    ack_message = None
     try:
-
-        clip_send_group_button(
-            message
+        # Copy (not forward) so the customer identity is not exposed in Group 1.
+        copied = bot.copy_message(
+            chat_id=CLIP_CHANNEL_VIDEO,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
         )
+        group_message_id = int(copied.message_id)
+
+        ack_message = bot.send_message(
+            message.chat.id,
+            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\\n\\n"
+            "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
+            parse_mode="HTML"
+        )
+
+        task_id = group_clip_create_task(
+            message,
+            video_info,
+            ack_message,
+            source_chat_id=CLIP_CHANNEL_VIDEO,
+            source_message_id=group_message_id
+        )
+        if not task_id:
+            try:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, group_message_id)
+            except Exception:
+                logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
+            bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
+            return
+
+        logging.info(
+            "PRIVATE VIDEO COPIED TO GROUP 1 AND TASK CREATED: user=%s task=%s group_message=%s",
+            message.from_user.id, task_id, group_message_id
+        )
+
+        # Preserve the existing pending-order limit behavior.
+        try:
+            if group_clip_pending_count(message.from_user.id) >= 10:
+                try:
+                    bot.delete_message(message.chat.id, ack_message.message_id)
+                except Exception:
+                    logging.exception("PENDING LIMIT ACK DELETE FAILED")
+                group_clip_send_pending_block(message, task_id)
+                return
+        except Exception:
+            logging.exception("PENDING ORDER LIMIT CHECK FAILED")
 
     except Exception as error:
+        logging.exception("PRIVATE VIDEO -> GROUP 1 -> TASK FLOW FAILED")
+        if ack_message:
+            try:
+                bot.edit_message_text(
+                    "<b>Yi hakuri, an samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima.</b>",
+                    chat_id=message.chat.id,
+                    message_id=ack_message.message_id,
+                    parse_mode="HTML"
+                )
+            except Exception:
+                logging.exception("PRIVATE VIDEO FAILURE ACK EDIT FAILED")
+        else:
+            try:
+                bot.send_message(
+                    message.chat.id,
+                    "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
+                )
+            except Exception:
+                logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
 
-        logging.exception(
-            "CLIP GROUP INVITE FAILED"
-        )
-
-        bot.reply_to(
-            message,
-            "❌ An samu matsala wajen samun link din Group.\n"
-            "Don Allah ka sake gwadawa anjima."
-        )
-
-        logging.error(
-            "CLIP GROUP LINK ERROR: %s",
-            str(error)
-        )
-
+        # Remove the relay copy if task creation failed, to avoid orphaned clips.
+        if copied is not None:
+            try:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
+            except Exception:
+                logging.exception("ORPHANED GROUP VIDEO CLEANUP FAILED")
+        logging.error("PRIVATE VIDEO FLOW ERROR: %s", str(error))
         return
 
 
 # ============================================================
+# END BOT1BLOCKS.PY
+# ============================================================
+
+
+
+
+
+
+
+
+
+
 
 
 # ============================================================
