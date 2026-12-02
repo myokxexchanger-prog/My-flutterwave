@@ -4071,6 +4071,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
 # Uses the existing bot and existing database connection functions.
@@ -4887,6 +4888,12 @@ def group_clip_delete_user_submission(payload):
 
 
 def group_clip_send_not_found_to_user(payload):
+    """Send the not-found response as a caption on the exact submitted video.
+
+    Copy the relay video from Still Clip Group first, then remove the user's
+    original DM video and the old acknowledgement. This keeps the response
+    tied to the correct clip even when the user submitted several videos.
+    """
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
@@ -4895,8 +4902,20 @@ def group_clip_send_not_found_to_user(payload):
         "idan akwai fim din zan sanar da kai.</b>\n\n"
         "<b>Mun gode sosai 🙏</b>"
     )
+
+    # The saved Telegram IDs point to this user's exact copied video in the
+    # Still Clip Group, not to another video or a plain text acknowledgement.
+    sent = bot.copy_message(
+        chat_id=user_id,
+        from_chat_id=int(payload["telegram_chat_id"]),
+        message_id=int(payload["telegram_message_id"]),
+        caption=caption,
+        parse_mode="HTML"
+    )
+
+    # Keep the requested cleanup, but only after the video+caption is sent.
     group_clip_delete_user_submission(payload)
-    return bot.send_message(user_id, caption, parse_mode="HTML")
+    return sent
 
 
 def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_id):
@@ -7491,8 +7510,6 @@ def bot1_clip_video_receiver(message):
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
-
-
 
 
 
@@ -16028,7 +16045,7 @@ def series_collect_files(m):
 
         else:
             bot.edit_message_text(
-                f"✅ An karɓi ({total})\n📂 {file_name}",
+                f"✅ An karɓi ({total})\n?? {file_name}",
                 uid,
                 sess["progress_msg_id"]
             )
