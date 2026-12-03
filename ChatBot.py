@@ -2313,1761 +2313,6 @@ def telegram_webhook():
 
 
 
-# ============================================================
-# MOVIE ORIGINAL NAME RECOGNITION SYSTEM
-# COMPLETE CORRECTED VERSION
-#
-# MAIN DATABASE (READ ONLY):
-#   items
-#   series
-#
-# ALL CHAT DATABASE (WRITE ONLY):
-#   movies_name
-#
-# POSTER RELATION:
-#   series.file_id = items.file_id
-#
-# NO ALTER TABLE
-# NO INSERT / UPDATE / DELETE IN MAIN DATABASE
-# NO CHANGE TO ADD MOVIE
-# NO CHANGE TO FILM UPDATER
-# NO ORDER_ITEMS MODIFICATION
-# ============================================================
-
-import re
-import uuid
-import threading
-
-from telebot.types import (
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    InputMediaPhoto
-)
-
-
-# ============================================================
-# REQUIRED EXISTING VARIABLES
-# ============================================================
-#
-# bot
-# ADMINS
-# MOVIES_NAME
-# get_conn()
-# get_all_chat_db_conn()
-#
-# movies_name table:
-# group_key
-# original_title
-# release_year
-# lead_actors
-#
-# ============================================================
-
-
-# ============================================================
-# GLOBAL MEMORY
-# ============================================================
-
-MOVIES_NAME_BATCH = []
-
-MOVIES_NAME_PROCESSING = False
-
-MOVIES_NAME_LOCK = threading.RLock()
-
-MOVIES_NAME_ACTIVE = {}
-
-
-# ============================================================
-# NORMALIZE TITLE
-# CASE AND EXTRA SPACES ARE IGNORED.
-# LETTERS AND PUNCTUATION MUST MATCH.
-# ============================================================
-
-def movies_name_normalize(value):
-
-    return re.sub(
-        r"\s+",
-        " ",
-        str(value or "").strip()
-    ).casefold()
-
-
-# ============================================================
-# CHANNEL / ADMIN SECURITY
-# ============================================================
-
-def movies_name_is_admin(message):
-
-    sender = getattr(
-        message,
-        "from_user",
-        None
-    )
-
-    if sender and sender.id in ADMINS:
-        return True
-
-    sender_chat = getattr(
-        message,
-        "sender_chat",
-        None
-    )
-
-    # Telegram may hide the individual publisher
-    # of a channel post.
-    #
-    # Only trusted admins should have permission
-    # to publish in this private channel.
-
-    if (
-        sender_chat
-        and sender_chat.id == MOVIES_NAME
-    ):
-        return True
-
-    return False
-
-
-# ============================================================
-# PARSE MOVIE CAPTION
-#
-# FIRST LINE:
-#   ADMIN TITLE
-#
-# OPTIONAL LINES BEFORE ORIGINAL TITLE:
-#   LEAD ACTORS
-#
-# REQUIRED:
-#   ORIGINAL TITLE - YEAR
-#
-# OPTIONAL AFTER YEAR:
-#   PRICE / OTHER TEXT
-#
-# UPDATE:
-#   MUST BE FINAL NON-EMPTY LINE
-# ============================================================
-
-def movies_name_parse(text):
-
-    lines = [
-        line.strip()
-        for line in (text or "").splitlines()
-        if line.strip()
-    ]
-
-    if len(lines) < 2:
-        return None
-
-    update_mode = False
-
-    # UPDATE only works when it is the last line.
-
-    if lines[-1].casefold() == "update":
-
-        update_mode = True
-        lines.pop()
-
-    if len(lines) < 2:
-        return None
-
-    admin_title = lines[0]
-
-    if not admin_title:
-        return None
-
-    year_pattern = re.compile(
-        r"^(.+?)\s*-\s*((?:18|19|20|21)\d{2})$"
-    )
-
-    original_title = None
-    release_year = None
-    original_index = None
-
-    for index in range(1, len(lines)):
-
-        match = year_pattern.match(
-            lines[index]
-        )
-
-        if match:
-
-            original_title = match.group(1).strip()
-
-            release_year = int(match.group(2))
-
-            original_index = index
-
-            break
-
-    if not original_title or not release_year:
-        return None
-
-    # Lines before original title are actors.
-    # Price and other lines after the year are ignored.
-
-    actor_lines = lines[1:original_index]
-
-    lead_actors = (
-        "\n".join(actor_lines).strip()
-        if actor_lines
-        else None
-    )
-
-    return {
-
-        "admin_title": admin_title,
-
-        "original_title": original_title,
-
-        "release_year": release_year,
-
-        "lead_actors": lead_actors,
-
-        "update_mode": update_mode
-
-    }
-
-
-# ============================================================
-# FIND EXACT MOVIE AND POSTER
-#
-# READ ONLY:
-#   items
-#   series
-#
-# POSTER:
-#   series.file_id = items.file_id
-#
-# SAME GROUP KEY = ONE MOVIE
-# DIFFERENT GROUP KEYS = DIFFERENT MOVIES
-# ============================================================
-
-def movies_name_find_candidates(admin_title):
-
-    conn = None
-    cur = None
-
-    try:
-
-        conn = get_conn()
-        cur = conn.cursor()
-
-        normalized_title = movies_name_normalize(
-            admin_title
-        )
-
-        cur.execute(
-            """
-            SELECT
-                i.id,
-                i.group_key,
-                i.title,
-                s.poster_file_id
-
-            FROM items i
-
-            LEFT JOIN series s
-                ON s.file_id = i.file_id
-
-            WHERE
-                LOWER(
-                    REGEXP_REPLACE(
-                        BTRIM(i.title),
-                        '[[:space:]]+',
-                        ' ',
-                        'g'
-                    )
-                ) = LOWER(%s)
-
-            ORDER BY i.id ASC
-            """,
-            (normalized_title,)
-        )
-
-        rows = cur.fetchall()
-
-        if not rows:
-
-            return {
-                "status": "not_found",
-                "candidates": []
-            }
-
-        groups = {}
-
-        missing_group_key = False
-
-        for (
-            item_id,
-            group_key,
-            db_title,
-            poster_file_id
-        ) in rows:
-
-            # Final exact comparison.
-
-            if (
-                movies_name_normalize(db_title)
-                != normalized_title
-            ):
-                continue
-
-            if (
-                not group_key
-                or not str(group_key).strip()
-            ):
-
-                missing_group_key = True
-                continue
-
-            key = str(group_key)
-
-            if key not in groups:
-
-                groups[key] = {
-
-                    "group_key": key,
-
-                    "title": db_title,
-
-                    "poster_file_id": poster_file_id,
-
-                    "item_ids": [item_id]
-
-                }
-
-            else:
-
-                if item_id not in groups[key]["item_ids"]:
-
-                    groups[key]["item_ids"].append(
-                        item_id
-                    )
-
-                if (
-                    not groups[key]["poster_file_id"]
-                    and poster_file_id
-                ):
-
-                    groups[key]["poster_file_id"] = (
-                        poster_file_id
-                    )
-
-        # Do not guess when matching items
-        # have missing group keys.
-
-        if missing_group_key:
-
-            return {
-
-                "status": "missing_group_key",
-
-                "candidates": []
-
-            }
-
-        candidates = list(groups.values())
-
-        if not candidates:
-
-            return {
-
-                "status": "not_found",
-
-                "candidates": []
-
-            }
-
-        if len(candidates) > 1:
-
-            return {
-
-                "status": "duplicate",
-
-                "candidates": candidates,
-
-                "count": len(candidates)
-
-            }
-
-        return {
-
-            "status": "success",
-
-            "group_key": candidates[0]["group_key"],
-
-            "candidates": candidates
-
-        }
-
-    except Exception as e:
-
-        print(
-            "❌ ITEMS / SERIES SEARCH ERROR:",
-            repr(e)
-        )
-
-        return {
-
-            "status": "database_error",
-
-            "candidates": [],
-
-            "error": str(e)
-
-        }
-
-    finally:
-
-        if cur:
-            cur.close()
-
-        if conn:
-            conn.close()
-
-
-# ============================================================
-# SAVE / UPDATE MOVIES_NAME
-#
-# INSERT:
-#   ONLY WHEN UPDATE IS ABSENT
-#   EXISTING RECORD IS REJECTED
-#
-# UPDATE:
-#   ONLY WHEN FINAL UPDATE MARKER EXISTS
-#   EXISTING RECORD MUST BE FOUND
-#
-# OLD ACTORS ARE PRESERVED IF OMITTED
-# ============================================================
-
-def movies_name_save(
-    group_key,
-    original_title,
-    release_year,
-    lead_actors,
-    update_mode=False
-):
-
-    conn = None
-    cur = None
-
-    try:
-
-        conn = get_all_chat_db_conn()
-        cur = conn.cursor()
-
-        # ================= UPDATE MODE =================
-
-        if update_mode:
-
-            cur.execute(
-                """
-                UPDATE movies_name
-
-                SET
-                    original_title = %s,
-
-                    release_year = %s,
-
-                    lead_actors = COALESCE(
-                        %s,
-                        lead_actors
-                    )
-
-                WHERE group_key = %s
-
-                RETURNING group_key
-                """,
-                (
-                    original_title,
-                    release_year,
-                    lead_actors,
-                    group_key
-                )
-            )
-
-            updated = cur.fetchone()
-
-            if not updated:
-
-                conn.rollback()
-
-                return {
-                    "status": "update_not_found"
-                }
-
-            conn.commit()
-
-            return {
-                "status": "updated"
-            }
-
-        # ================= INSERT MODE =================
-
-        cur.execute(
-            """
-            INSERT INTO movies_name (
-                group_key,
-                original_title,
-                release_year,
-                lead_actors
-            )
-
-            VALUES (%s, %s, %s, %s)
-
-            ON CONFLICT (group_key)
-            DO NOTHING
-
-            RETURNING group_key
-            """,
-            (
-                group_key,
-                original_title,
-                release_year,
-                lead_actors
-            )
-        )
-
-        inserted = cur.fetchone()
-
-        if not inserted:
-
-            conn.rollback()
-
-            return {
-                "status": "already_exists"
-            }
-
-        conn.commit()
-
-        return {
-            "status": "inserted"
-        }
-
-    except Exception as e:
-
-        if conn:
-            conn.rollback()
-
-        print(
-            "❌ MOVIES_NAME SAVE ERROR:",
-            repr(e)
-        )
-
-        return {
-
-            "status": "database_error",
-
-            "error": str(e)
-
-        }
-
-    finally:
-
-        if cur:
-            cur.close()
-
-        if conn:
-            conn.close()
-
-
-# ============================================================
-# PROCESS SELECTED MOVIE
-# ============================================================
-
-def movies_name_process_selected(
-    item,
-    movie_data,
-    group_key
-):
-
-    result = movies_name_save(
-
-        group_key=group_key,
-
-        original_title=movie_data["original_title"],
-
-        release_year=movie_data["release_year"],
-
-        lead_actors=movie_data["lead_actors"],
-
-        update_mode=movie_data["update_mode"]
-
-    )
-
-    status = result["status"]
-
-    if status == "inserted":
-
-        action = "INSERTED"
-
-    elif status == "updated":
-
-        action = "UPDATED"
-
-    elif status == "already_exists":
-
-        return {
-
-            "success": False,
-
-            "reason": (
-                "DUPLICATE RECORD.\n"
-                "This group_key already exists.\n"
-                "Nothing was changed.\n"
-                "Use UPDATE as the final caption line."
-            )
-
-        }
-
-    elif status == "update_not_found":
-
-        return {
-
-            "success": False,
-
-            "reason": (
-                "UPDATE REJECTED.\n"
-                "No existing movies_name record was found.\n"
-                "No new record was created."
-            )
-
-        }
-
-    else:
-
-        return {
-
-            "success": False,
-
-            "reason": (
-                "DATABASE ERROR:\n"
-                + result.get("error", "Unknown error")
-            )
-
-        }
-
-    return {
-
-        "success": True,
-
-        "action": action,
-
-        "group_key": group_key,
-
-        "admin_title": movie_data["admin_title"]
-
-    }
-
-
-# ============================================================
-# ERROR REPORT
-# ============================================================
-
-def movies_name_send_error(item, index, reason):
-
-    try:
-
-        caption = (
-            f"❌ MOVIE ERROR\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"Item: {index}\n\n"
-            f"Reason:\n{reason}"
-        )
-
-        photo = item.get("photo_file_id")
-
-        if photo:
-
-            bot.send_photo(
-
-                MOVIES_NAME,
-
-                photo,
-
-                caption=caption,
-
-                parse_mode=None
-
-            )
-
-        else:
-
-            bot.send_message(
-
-                MOVIES_NAME,
-
-                caption + "\n\n" + item.get(
-                    "text",
-                    ""
-                )[:1500],
-
-                parse_mode=None
-
-            )
-
-    except Exception as e:
-
-        print(
-            "❌ ERROR REPORT FAILED:",
-            repr(e)
-        )
-
-
-# ============================================================
-# PROGRESS
-# ============================================================
-
-def movies_name_update_progress(active):
-
-    try:
-
-        bot.edit_message_text(
-
-            f"⏳ Work done "
-            f"{active['index']}/{active['total']}",
-
-            MOVIES_NAME,
-
-            active["progress_message_id"],
-
-            parse_mode=None
-
-        )
-
-    except Exception as e:
-
-        print(
-            "⚠️ PROGRESS UPDATE ERROR:",
-            repr(e)
-        )
-
-
-# ============================================================
-# KEYBOARD
-#
-# ROW 1: YES | NEXT
-# ROW 2: BACK | NO
-# ============================================================
-
-def movies_name_selection_keyboard(token):
-
-    kb = InlineKeyboardMarkup()
-
-    kb.row(
-
-        InlineKeyboardButton(
-            "Yes ✅",
-            callback_data=f"mn:yes:{token}"
-        ),
-
-        InlineKeyboardButton(
-            "Next ➡️",
-            callback_data=f"mn:next:{token}"
-        )
-
-    )
-
-    kb.row(
-
-        InlineKeyboardButton(
-            "↖️ Back",
-            callback_data=f"mn:back:{token}"
-        ),
-
-        InlineKeyboardButton(
-            "No ❌",
-            callback_data=f"mn:no:{token}"
-        )
-
-    )
-
-    return kb
-
-
-# ============================================================
-# SHOW POSTER / CANDIDATE
-# ============================================================
-
-def movies_name_show_candidate(active):
-
-    candidates = active["candidates"]
-
-    page = active["page"]
-
-    candidate = candidates[page]
-
-    total = len(candidates)
-
-    caption = (
-
-        "⚠️ AN SAMU FINA-FINAI MASU SUNA IRI DAYA\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-
-        f"Admin title: {active['movie_data']['admin_title']}\n\n"
-
-        f"Candidate: {page + 1}/{total}\n\n"
-
-        f"Group Key:\n{candidate['group_key']}\n\n"
-
-        "Shin wannan ne fim ɗin da kake nufi?\n\n"
-
-        "Yes = Zaɓi wannan fim\n"
-        "Next = Fim na gaba\n"
-        "Back = Fim na baya\n"
-        "No = Soke dukkan batch ɗin"
-
-    )
-
-    keyboard = movies_name_selection_keyboard(
-        active["token"]
-    )
-
-    photo = candidate.get("poster_file_id")
-
-    old_message_id = active.get(
-        "selection_message_id"
-    )
-
-    # ================= POSTER AVAILABLE =================
-
-    if photo:
-
-        if old_message_id:
-
-            try:
-
-                bot.edit_message_media(
-
-                    media=InputMediaPhoto(
-                        media=photo,
-                        caption=caption
-                    ),
-
-                    chat_id=MOVIES_NAME,
-
-                    message_id=old_message_id,
-
-                    reply_markup=keyboard
-
-                )
-
-                return
-
-            except Exception as e:
-
-                print(
-                    "⚠️ POSTER EDIT ERROR:",
-                    repr(e)
-                )
-
-                try:
-
-                    bot.delete_message(
-                        MOVIES_NAME,
-                        old_message_id
-                    )
-
-                except:
-                    pass
-
-        msg = bot.send_photo(
-
-            MOVIES_NAME,
-
-            photo,
-
-            caption=caption,
-
-            parse_mode=None,
-
-            reply_markup=keyboard
-
-        )
-
-    # ================= POSTER NOT AVAILABLE =================
-
-    else:
-
-        text = (
-            caption
-            + "\n\n⚠️ Ba a samu poster ta series.file_id ba."
-            + "\nBa za a iya tabbatar da wannan fim ta hoto ba."
-        )
-
-        if old_message_id:
-
-            try:
-
-                bot.edit_message_text(
-
-                    text,
-
-                    MOVIES_NAME,
-
-                    old_message_id,
-
-                    reply_markup=keyboard,
-
-                    parse_mode=None
-
-                )
-
-                return
-
-            except:
-                pass
-
-        msg = bot.send_message(
-
-            MOVIES_NAME,
-
-            text,
-
-            parse_mode=None,
-
-            reply_markup=keyboard
-
-        )
-
-    active["selection_message_id"] = msg.message_id
-
-
-# ============================================================
-# FINISH BATCH
-# ============================================================
-
-def movies_name_finish_batch(token):
-
-    global MOVIES_NAME_PROCESSING
-
-    active = MOVIES_NAME_ACTIVE.get(token)
-
-    if not active:
-        return
-
-    try:
-
-        bot.send_message(
-
-            MOVIES_NAME,
-
-            (
-                "🏁 MOVIES BATCH COMPLETED\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"📦 Total: {active['total']}\n"
-                f"✅ Successful: {active['successful']}\n"
-                f"🆕 New records: {active['inserted']}\n"
-                f"🔄 Updated records: {active['updated']}\n"
-                f"❌ Failed: {active['failed']}\n\n"
-                "All items have been processed."
-            ),
-
-            parse_mode=None
-
-        )
-
-    except Exception as e:
-
-        print(
-            "❌ FINAL REPORT ERROR:",
-            repr(e)
-        )
-
-    finally:
-
-        with MOVIES_NAME_LOCK:
-
-            MOVIES_NAME_ACTIVE.pop(token, None)
-
-            MOVIES_NAME_PROCESSING = False
-
-        print(
-            "✅ MOVIES BATCH FINISHED"
-        )
-
-
-# ============================================================
-# PROCESS NEXT ITEM IN BATCH
-# ============================================================
-
-def movies_name_process_next(token):
-
-    active = MOVIES_NAME_ACTIVE.get(token)
-
-    if not active:
-        return
-
-    try:
-
-        while active["index"] < active["total"]:
-
-            if token not in MOVIES_NAME_ACTIVE:
-                return
-
-            index = active["index"]
-
-            item = active["batch"][index]
-
-            try:
-
-                # ================= PARSE =================
-
-                movie_data = movies_name_parse(
-                    item.get("text", "")
-                )
-
-                if not movie_data:
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        index + 1,
-
-                        (
-                            "INVALID CAPTION FORMAT.\n\n"
-                            "Expected:\n"
-                            "Admin title\n"
-                            "Optional actors\n"
-                            "Original title - YEAR\n"
-                            "Optional price / extra lines\n"
-                            "Optional final UPDATE"
-                        )
-
-                    )
-
-                    active["index"] += 1
-
-                    movies_name_update_progress(active)
-
-                    continue
-
-                # ================= SEARCH MAIN DATABASE =================
-
-                match = movies_name_find_candidates(
-                    movie_data["admin_title"]
-                )
-
-                status = match["status"]
-
-                if status == "not_found":
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        index + 1,
-
-                        "MOVIE NOT FOUND IN ITEMS. Exact title match failed."
-
-                    )
-
-                    active["index"] += 1
-
-                    movies_name_update_progress(active)
-
-                    continue
-
-                if status == "missing_group_key":
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        index + 1,
-
-                        "Matching item has a missing group_key. Saving rejected."
-
-                    )
-
-                    active["index"] += 1
-
-                    movies_name_update_progress(active)
-
-                    continue
-
-                if status == "database_error":
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        index + 1,
-
-                        "ITEMS / SERIES DATABASE ERROR:\n"
-                        + match.get("error", "")
-
-                    )
-
-                    active["index"] += 1
-
-                    movies_name_update_progress(active)
-
-                    continue
-
-                # ================= MULTIPLE GROUP KEYS =================
-
-                if status == "duplicate":
-
-                    active["current_item"] = item
-
-                    active["movie_data"] = movie_data
-
-                    active["candidates"] = match["candidates"]
-
-                    active["page"] = 0
-
-                    active["waiting_selection"] = True
-
-                    movies_name_show_candidate(active)
-
-                    print(
-                        "⚠️ ADMIN SELECTION REQUIRED:",
-                        movie_data["admin_title"]
-                    )
-
-                    return
-
-                # ================= ONE GROUP KEY =================
-
-                group_key = match["group_key"]
-
-                result = movies_name_process_selected(
-
-                    item,
-
-                    movie_data,
-
-                    group_key
-
-                )
-
-                if result["success"]:
-
-                    active["successful"] += 1
-
-                    if result["action"] == "INSERTED":
-
-                        active["inserted"] += 1
-
-                    elif result["action"] == "UPDATED":
-
-                        active["updated"] += 1
-
-                    print(
-                        "✅ MOVIE SAVED:",
-                        result["action"],
-                        group_key
-                    )
-
-                else:
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        index + 1,
-
-                        result["reason"]
-
-                    )
-
-                active["index"] += 1
-
-                movies_name_update_progress(active)
-
-            except Exception as e:
-
-                active["failed"] += 1
-
-                movies_name_send_error(
-
-                    item,
-
-                    index + 1,
-
-                    "UNEXPECTED ERROR:\n" + repr(e)
-
-                )
-
-                active["index"] += 1
-
-                movies_name_update_progress(active)
-
-        movies_name_finish_batch(token)
-
-    except Exception as e:
-
-        print(
-            "🔥 BATCH PROCESSING ERROR:",
-            repr(e)
-        )
-
-        movies_name_finish_batch(token)
-
-
-# ============================================================
-# CANCEL ENTIRE BATCH
-# ============================================================
-
-def movies_name_cancel_batch(token):
-
-    global MOVIES_NAME_PROCESSING
-
-    active = MOVIES_NAME_ACTIVE.get(token)
-
-    if not active:
-        return
-
-    remaining = (
-        active["total"] - active["index"]
-    )
-
-    with MOVIES_NAME_LOCK:
-
-        MOVIES_NAME_ACTIVE.pop(token, None)
-
-        MOVIES_NAME_BATCH.clear()
-
-        MOVIES_NAME_PROCESSING = False
-
-    try:
-
-        bot.send_message(
-
-            MOVIES_NAME,
-
-            (
-                "🚫 MOVIES BATCH CANCELLED\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "Admin cancelled the operation.\n\n"
-                f"Remaining items discarded: {remaining}\n"
-                "No further processing will continue."
-            ),
-
-            parse_mode=None
-
-        )
-
-    except Exception as e:
-
-        print(
-            "❌ CANCEL MESSAGE ERROR:",
-            repr(e)
-        )
-
-    print(
-        "🚫 MOVIES BATCH CANCELLED"
-    )
-
-
-# ============================================================
-# CALLBACK HANDLER
-# YES / NEXT / BACK / NO
-# ============================================================
-
-@bot.callback_query_handler(
-    func=lambda c: (
-        c.data
-        and c.data.startswith("mn:")
-    )
-)
-def movies_name_selection_callback(c):
-
-    try:
-
-        # ================= ADMIN SECURITY =================
-
-        if c.from_user.id not in ADMINS:
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "⛔ Ba ka da izinin yin wannan aikin.",
-
-                show_alert=True
-
-            )
-
-            return
-
-        # ================= CHANNEL SECURITY =================
-
-        if (
-            not c.message
-            or c.message.chat.id != MOVIES_NAME
-        ):
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "Invalid channel.",
-
-                show_alert=True
-
-            )
-
-            return
-
-        parts = c.data.split(":")
-
-        if len(parts) != 3:
-            return
-
-        action = parts[1]
-
-        token = parts[2]
-
-        active = MOVIES_NAME_ACTIVE.get(token)
-
-        if not active:
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "Wannan aikin ya ƙare ko an soke shi.",
-
-                show_alert=True
-
-            )
-
-            return
-
-        if not active.get("waiting_selection"):
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "Babu zaɓin da ake jira.",
-
-                show_alert=True
-
-            )
-
-            return
-
-        # ================= NEXT =================
-
-        if action == "next":
-
-            if (
-                active["page"]
-                >= len(active["candidates"]) - 1
-            ):
-
-                bot.answer_callback_query(
-
-                    c.id,
-
-                    "❌ Babu wani fim a page din gaba!",
-
-                    show_alert=True
-
-                )
-
-                return
-
-            active["page"] += 1
-
-            movies_name_show_candidate(active)
-
-            bot.answer_callback_query(
-                c.id,
-                "An buɗe fim na gaba."
-            )
-
-            return
-
-        # ================= BACK =================
-
-        if action == "back":
-
-            if active["page"] <= 0:
-
-                bot.answer_callback_query(
-
-                    c.id,
-
-                    "❌ Babu wani fim a page din baya!",
-
-                    show_alert=True
-
-                )
-
-                return
-
-            active["page"] -= 1
-
-            movies_name_show_candidate(active)
-
-            bot.answer_callback_query(
-                c.id,
-                "An koma fim na baya."
-            )
-
-            return
-
-        # ================= NO =================
-
-        if action == "no":
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "An soke batch ɗin.",
-
-                show_alert=True
-
-            )
-
-            movies_name_cancel_batch(token)
-
-            return
-
-        # ================= YES =================
-
-        if action == "yes":
-
-            # Prevent double-clicks.
-
-            active["waiting_selection"] = False
-
-            candidate = active["candidates"][
-                active["page"]
-            ]
-
-            group_key = candidate["group_key"]
-
-            item = active["current_item"]
-
-            movie_data = active["movie_data"]
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "Ana adana fim ɗin da ka zaɓa..."
-
-            )
-
-            try:
-
-                result = movies_name_process_selected(
-
-                    item,
-
-                    movie_data,
-
-                    group_key
-
-                )
-
-                if result["success"]:
-
-                    active["successful"] += 1
-
-                    if result["action"] == "INSERTED":
-
-                        active["inserted"] += 1
-
-                    elif result["action"] == "UPDATED":
-
-                        active["updated"] += 1
-
-                    print(
-                        "✅ ADMIN SELECTED:",
-                        group_key
-                    )
-
-                else:
-
-                    active["failed"] += 1
-
-                    movies_name_send_error(
-
-                        item,
-
-                        active["index"] + 1,
-
-                        result["reason"]
-
-                    )
-
-            except Exception as e:
-
-                active["failed"] += 1
-
-                movies_name_send_error(
-
-                    item,
-
-                    active["index"] + 1,
-
-                    "SELECTION SAVE ERROR:\n" + repr(e)
-
-                )
-
-            # ================= NEXT BATCH ITEM =================
-
-            active["index"] += 1
-
-            active["current_item"] = None
-
-            active["movie_data"] = None
-
-            active["candidates"] = []
-
-            active["page"] = 0
-
-            active["selection_message_id"] = None
-
-            movies_name_update_progress(active)
-
-            threading.Thread(
-
-                target=movies_name_process_next,
-
-                args=(token,),
-
-                daemon=True
-
-            ).start()
-
-            return
-
-    except Exception as e:
-
-        print(
-            "🔥 MOVIES CALLBACK ERROR:",
-            repr(e)
-        )
-
-        try:
-
-            bot.answer_callback_query(
-
-                c.id,
-
-                "An samu kuskuren system.",
-
-                show_alert=True
-
-            )
-
-        except:
-            pass
-
-
-# ============================================================
-# PRIVATE CHANNEL HANDLER
-# PHOTO / TEXT COLLECTION
-# WAIT FOR DONE
-# ============================================================
-
-@bot.channel_post_handler(
-    content_types=["photo", "text"]
-)
-def movies_name_channel_handler(m):
-
-    global MOVIES_NAME_PROCESSING
-
-    try:
-
-        # ================= CHANNEL CHECK =================
-
-        if m.chat.id != MOVIES_NAME:
-            return
-
-        # ================= ADMIN CHECK =================
-
-        if not movies_name_is_admin(m):
-            return
-
-        # ================= READ INPUT =================
-
-        if m.content_type == "photo":
-
-            incoming_text = m.caption or ""
-
-            photo_file_id = m.photo[-1].file_id
-
-        elif m.content_type == "text":
-
-            incoming_text = m.text or ""
-
-            photo_file_id = None
-
-        else:
-            return
-
-        # ================= DONE COMMAND =================
-
-        if (
-            m.content_type == "text"
-            and incoming_text.strip().casefold() == "done"
-        ):
-
-            with MOVIES_NAME_LOCK:
-
-                if MOVIES_NAME_PROCESSING:
-
-                    bot.send_message(
-
-                        MOVIES_NAME,
-
-                        "⚠️ Another batch is currently processing.",
-
-                        parse_mode=None
-
-                    )
-
-                    return
-
-                if not MOVIES_NAME_BATCH:
-
-                    bot.send_message(
-
-                        MOVIES_NAME,
-
-                        "⚠️ No movies waiting for processing.",
-
-                        parse_mode=None
-
-                    )
-
-                    return
-
-                batch = list(MOVIES_NAME_BATCH)
-
-                MOVIES_NAME_BATCH.clear()
-
-                MOVIES_NAME_PROCESSING = True
-
-                token = uuid.uuid4().hex[:10]
-
-                progress = bot.send_message(
-
-                    MOVIES_NAME,
-
-                    f"⏳ Work done 0/{len(batch)}",
-
-                    parse_mode=None
-
-                )
-
-                MOVIES_NAME_ACTIVE[token] = {
-
-                    "token": token,
-
-                    "batch": batch,
-
-                    "index": 0,
-
-                    "total": len(batch),
-
-                    "successful": 0,
-
-                    "failed": 0,
-
-                    "inserted": 0,
-
-                    "updated": 0,
-
-                    "progress_message_id": progress.message_id,
-
-                    "waiting_selection": False,
-
-                    "current_item": None,
-
-                    "movie_data": None,
-
-                    "candidates": [],
-
-                    "page": 0,
-
-                    "selection_message_id": None
-
-                }
-
-            threading.Thread(
-
-                target=movies_name_process_next,
-
-                args=(token,),
-
-                daemon=True
-
-            ).start()
-
-            return
-
-        # ================= BLOCK WHILE PROCESSING =================
-
-        with MOVIES_NAME_LOCK:
-
-            if MOVIES_NAME_PROCESSING:
-
-                bot.send_message(
-
-                    MOVIES_NAME,
-
-                    "⚠️ Ana sarrafa batch na yanzu. Jira ya gama.",
-
-                    parse_mode=None
-
-                )
-
-                return
-
-            MOVIES_NAME_BATCH.append({
-
-                "message_id": m.message_id,
-
-                "photo_file_id": photo_file_id,
-
-                "text": incoming_text,
-
-                "content_type": m.content_type
-
-            })
-
-            current_total = len(
-                MOVIES_NAME_BATCH
-            )
-
-        # Silent collection until DONE.
-
-        print(
-            f"📥 MOVIES_NAME COLLECTED: {current_total}"
-        )
-
-    except Exception as e:
-
-        print(
-            "🔥 MOVIES_NAME CHANNEL HANDLER ERROR:",
-            repr(e)
-        )
-
-# ============================================================
-# END OF MOVIE ORIGINAL NAME SYSTEM
-# ============================================================
-
 
 
 # ============================================================
@@ -7276,437 +5521,6 @@ def ai_order_build_caption(
 
 
 # ============================================================
-# BOT 1 — VIDEO RECEIVER SYSTEM
-# PRIVATE DM ONLY
-# VIDEO ONLY — NO IMAGE SYSTEM YET
-# 50MB LIMIT
-# ADULT CONTENT CAPTION CHECK
-# DONT_TALK CHAT PROTECTION
-# ADMIN ADD-MOVIE SYSTEM PROTECTED
-# CLIP GROUP INVITE BUTTON
-# ============================================================
-
-import os
-import re
-import logging
-import threading
-
-from datetime import datetime, timezone
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
-
-
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-CLIP_MAX_SIZE = 50 * 1024 * 1024
-
-
-# Admin must remain unaffected by this system.
-CLIP_ADMIN_ID = int(ADMIN_ID)
-
-_CLIP_LINK_LOCK = threading.RLock()
-
-
-# ============================================================
-# HELPERS
-# ============================================================
-
-def clip_is_private_user(message):
-
-    if not message or not message.chat:
-        return False
-
-    if message.chat.id in DONT_TALK:
-        return False
-
-    if message.chat.type != "private":
-        return False
-
-    if not message.from_user:
-        return False
-
-    if message.from_user.is_bot:
-        return False
-
-    # Protect admin and existing admin handlers.
-    if int(message.from_user.id) == CLIP_ADMIN_ID:
-        return False
-
-    return True
-
-
-def clip_get_user_name(user):
-
-    parts = [
-        getattr(user, "first_name", "") or "",
-        getattr(user, "last_name", "") or ""
-    ]
-
-    return " ".join(
-        item.strip()
-        for item in parts
-        if item.strip()
-    ) or "Unknown"
-
-
-def clip_get_user_tag(user):
-
-    username = getattr(user, "username", None)
-
-    return f"@{username}" if username else "Babu username"
-
-
-def clip_get_video_info(message):
-
-    if message.video:
-
-        item = message.video
-
-        return {
-            "file_id": item.file_id,
-            "file_unique_id": item.file_unique_id,
-            "file_size": int(item.file_size or 0),
-            "file_name": None,
-            "mime_type": item.mime_type or "video/mp4",
-            "file_type": "video"
-        }
-
-    if message.document:
-
-        item = message.document
-
-        mime = (item.mime_type or "").lower()
-
-        if not mime.startswith("video/"):
-            return None
-
-        return {
-            "file_id": item.file_id,
-            "file_unique_id": item.file_unique_id,
-            "file_size": int(item.file_size or 0),
-            "file_name": item.file_name,
-            "mime_type": item.mime_type,
-            "file_type": "document_video"
-        }
-
-    return None
-
-
-def clip_format_size(size):
-
-    return f"{int(size or 0) / (1024 * 1024):.2f} MB"
-
-
-# ============================================================
-# ADULT CONTENT CAPTION CHECK
-# ============================================================
-
-CLIP_ADULT_KEYWORDS = [
-
-    # English
-    "porn",
-    "pornography",
-    "xxx",
-    "sex film",
-    "sex video",
-    "adult video",
-    "adult movie",
-    "nude",
-    "nudity",
-    "erotic",
-    "hentai",
-    "sexual content",
-    "18+ adult",
-
-    # Hausa
-    "batsa",
-    "finafinan batsa",
-    "fim din batsa",
-    "bidiyon batsa",
-    "tsiraici",
-    "tsiraici",
-    "lalata",
-]
-
-
-def clip_is_adult_caption(caption):
-
-    caption = (caption or "").lower()
-
-    normalized = re.sub(
-        r"[\W_]+",
-        " ",
-        caption
-    )
-
-    for keyword in CLIP_ADULT_KEYWORDS:
-
-        keyword = keyword.lower()
-
-        if keyword in normalized:
-            return True
-
-    return False
-
-
-# ============================================================
-# REPORT ADULT CONTENT TO ADMIN REPORT CHANNEL
-# ============================================================
-
-def clip_send_adult_report(message, video_info):
-
-    user = message.from_user
-
-    full_name = clip_get_user_name(user)
-    username = clip_get_user_tag(user)
-
-    caption = (
-        "🚨 VIDEO CONTENT REPORT\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"User Full Name: {full_name}\n"
-        f"Username: {username}\n"
-        f"User ID: {user.id}\n"
-        f"Chat ID: {message.chat.id}\n"
-        f"Message ID: {message.message_id}\n"
-        f"Video Size: {clip_format_size(video_info['file_size'])}\n"
-        f"File Name: {video_info['file_name'] or 'Unknown'}\n"
-        f"File Unique ID: {video_info['file_unique_id']}\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"User Caption:\n{message.caption or 'No caption'}\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Report Time: {datetime.now(timezone.utc).isoformat()}"
-    )
-
-    try:
-
-        # Send the actual video with its report details.
-        bot.copy_message(
-            chat_id=AD_REPORT,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id,
-            caption=caption[:1024]
-        )
-
-    except Exception:
-
-        logging.exception(
-            "CLIP ADULT REPORT VIDEO COPY FAILED"
-        )
-
-        # Still send the report details if video copy fails.
-        bot.send_message(
-            AD_REPORT,
-            caption[:3900]
-        )
-
-
-# ============================================================
-# ADULT CONTENT RESPONSE
-# ============================================================
-
-def clip_reply_adult_content(message):
-
-    bot.reply_to(
-        message,
-        "Anan muna siyar da fina-finan da aka fassara zuwa harshen Hausa kawai.\n"
-        "Bamu da alaka da fina-finan batsa."
-    )
-
-
-# ============================================================
-# GET CLIP GROUP INVITE LINK
-# ============================================================
-
-def clip_create_group_invite(user_id):
-
-    with _CLIP_LINK_LOCK:
-
-        try:
-
-            invite = bot.create_chat_invite_link(
-                chat_id=CLIP_CHANNEL_VIDEO,
-                name=f"clip-user-{user_id}",
-                member_limit=1
-            )
-
-            return invite.invite_link
-
-        except Exception:
-
-            logging.exception(
-                "CLIP GROUP INVITE FAILED — USING GROUP_MEMBER"
-            )
-
-            return GROUP_MEMBER
-
-
-# ============================================================
-# SEND GROUP BUTTON TO USER
-# ============================================================
-
-def clip_send_group_button(message):
-
-    user_id = int(message.from_user.id)
-
-    invite_link = clip_create_group_invite(
-        user_id
-    )
-
-    keyboard = InlineKeyboardMarkup()
-
-    keyboard.add(
-        InlineKeyboardButton(
-            "🎬 SHIGA GROUP KA AIKA VIDEO",
-            url=invite_link
-        )
-    )
-
-    bot.reply_to(
-        message,
-        "Wannan short video ka tura min shi a wannan group idan kana son Full dinsa\n"
-        "Zan binciko maka shi\n"
-        "Ga Group din nawa\n"
-        "👇👇👇👇👇",
-        reply_markup=keyboard
-    )
-
-
-# ============================================================
-# MAIN VIDEO RECEIVER
-# PRIVATE USERS ONLY
-# ============================================================
-
-@bot.message_handler(
-    content_types=["video", "document"],
-    func=lambda message: clip_is_private_user(message)
-)
-def bot1_clip_video_receiver(message):
-    """
-    Private-only flow:
-    user DM -> Bot 1 copies video to CLIP_CHANNEL_VIDEO -> save copied
-    group message IDs in All Chat DB -> Bot 2 processes that group message.
-    """
-    video_info = group_clip_get_video(message)
-    if not video_info:
-        return
-
-    if video_info["file_size"] <= 0:
-        bot.reply_to(message, "❌ Ba a iya karanta girman bidiyon ba.")
-        return
-
-    if video_info["file_size"] > CLIP_MAX_SIZE:
-        bot.reply_to(
-            message,
-            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\n\n"
-            "Rage bidiyon ka turo minti kadan daga ciki😊\n\n"
-            "Sorry, the video you sent is larger than my 50MB limit.😔\n\n"
-            "Please trim it to a shorter clip and send it again.😊"
-        )
-        return
-
-    if group_clip_is_adult_caption(message.caption or ""):
-        try:
-            # Report directly from the user's private message.
-            clip_send_adult_report(message, video_info)
-        except Exception:
-            logging.exception("PRIVATE ADULT VIDEO REPORT FAILED")
-        clip_reply_adult_content(message)
-        return
-
-    copied = None
-    ack_message = None
-    try:
-        # Copy (not forward) so the customer identity is not exposed in Group 1.
-        copied = bot.copy_message(
-            chat_id=CLIP_CHANNEL_VIDEO,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
-        )
-        group_message_id = int(copied.message_id)
-
-        ack_message = bot.send_message(
-            message.chat.id,
-            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
-            "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
-            parse_mode="HTML",
-            reply_to_message_id=message.message_id
-        )
-
-        task_id = group_clip_create_task(
-            message,
-            video_info,
-            ack_message,
-            source_chat_id=CLIP_CHANNEL_VIDEO,
-            source_message_id=group_message_id
-        )
-        if not task_id:
-            try:
-                bot.delete_message(CLIP_CHANNEL_VIDEO, group_message_id)
-            except Exception:
-                logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
-            bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
-            return
-
-        logging.info(
-            "PRIVATE VIDEO COPIED TO GROUP 1 AND TASK CREATED: user=%s task=%s group_message=%s",
-            message.from_user.id, task_id, group_message_id
-        )
-
-        # Preserve the existing pending-order limit behavior.
-        try:
-            if group_clip_pending_count(message.from_user.id) >= 10:
-                group_clip_send_pending_block(message, task_id)
-                try:
-                    bot.delete_message(message.chat.id, message.message_id)
-                except Exception:
-                    logging.exception("PENDING LIMIT ORIGINAL VIDEO DELETE FAILED")
-                try:
-                    bot.delete_message(message.chat.id, ack_message.message_id)
-                except Exception:
-                    logging.exception("PENDING LIMIT ACK DELETE FAILED")
-                return
-        except Exception:
-            logging.exception("PENDING ORDER LIMIT CHECK FAILED")
-
-    except Exception as error:
-        logging.exception("PRIVATE VIDEO -> GROUP 1 -> TASK FLOW FAILED")
-        # Remove the submitted video and its temporary acknowledgement before
-        # displaying the final failure notice.
-        try:
-            bot.delete_message(message.chat.id, message.message_id)
-        except Exception:
-            logging.exception("PRIVATE VIDEO FAILURE ORIGINAL DELETE FAILED")
-        if ack_message:
-            try:
-                bot.delete_message(message.chat.id, ack_message.message_id)
-            except Exception:
-                logging.exception("PRIVATE VIDEO FAILURE ACK DELETE FAILED")
-        try:
-            bot.send_message(
-                message.chat.id,
-                "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
-            )
-        except Exception:
-            logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
-
-        # Remove the relay copy if task creation failed, to avoid orphaned clips.
-        if copied is not None:
-            try:
-                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
-            except Exception:
-                logging.exception("ORPHANED GROUP VIDEO CLEANUP FAILED")
-        logging.error("PRIVATE VIDEO FLOW ERROR: %s", str(error))
-        return
-
-# ============================================================
-# END OF FILE 1
-# Paste FILE 2 immediately below this file in the same Python module.
-# FILE 2 is a continuation of this file and uses its existing globals/helpers.
-# ============================================================
-
-
-
 
 # ============================================================
 # 23. AI MOVIE CHECKER — MANUAL REVIEW (INDEPENDENT FROM CHANGE MOVIE)
@@ -8452,6 +6266,2203 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
+
+
+
+
+
+
+
+
+
+
+# ============================================================
+# MOVIE ORIGINAL NAME RECOGNITION SYSTEM
+# COMPLETE CORRECTED VERSION
+#
+# MAIN DATABASE (READ ONLY):
+#   items
+#   series
+#
+# ALL CHAT DATABASE (WRITE ONLY):
+#   movies_name
+#
+# POSTER RELATION:
+#   series.file_id = items.file_id
+#
+# NO ALTER TABLE
+# NO INSERT / UPDATE / DELETE IN MAIN DATABASE
+# NO CHANGE TO ADD MOVIE
+# NO CHANGE TO FILM UPDATER
+# NO ORDER_ITEMS MODIFICATION
+# ============================================================
+
+import re
+import uuid
+import threading
+
+from telebot.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    InputMediaPhoto
+)
+
+
+# ============================================================
+# REQUIRED EXISTING VARIABLES
+# ============================================================
+#
+# bot
+# ADMINS
+# MOVIES_NAME
+# get_conn()
+# get_all_chat_db_conn()
+#
+# movies_name table:
+# group_key
+# original_title
+# release_year
+# lead_actors
+#
+# ============================================================
+
+
+# ============================================================
+# GLOBAL MEMORY
+# ============================================================
+
+MOVIES_NAME_BATCH = []
+
+MOVIES_NAME_PROCESSING = False
+
+MOVIES_NAME_LOCK = threading.RLock()
+
+MOVIES_NAME_ACTIVE = {}
+
+
+# ============================================================
+# NORMALIZE TITLE
+# CASE AND EXTRA SPACES ARE IGNORED.
+# LETTERS AND PUNCTUATION MUST MATCH.
+# ============================================================
+
+def movies_name_normalize(value):
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value or "").strip()
+    ).casefold()
+
+
+# ============================================================
+# CHANNEL / ADMIN SECURITY
+# ============================================================
+
+def movies_name_is_admin(message):
+
+    sender = getattr(
+        message,
+        "from_user",
+        None
+    )
+
+    if sender and sender.id in ADMINS:
+        return True
+
+    sender_chat = getattr(
+        message,
+        "sender_chat",
+        None
+    )
+
+    # Telegram may hide the individual publisher
+    # of a channel post.
+    #
+    # Only trusted admins should have permission
+    # to publish in this private channel.
+
+    if (
+        sender_chat
+        and sender_chat.id == MOVIES_NAME
+    ):
+        return True
+
+    return False
+
+
+# ============================================================
+# PARSE MOVIE CAPTION
+#
+# FIRST LINE:
+#   ADMIN TITLE
+#
+# OPTIONAL LINES BEFORE ORIGINAL TITLE:
+#   LEAD ACTORS
+#
+# REQUIRED:
+#   ORIGINAL TITLE - YEAR
+#
+# OPTIONAL AFTER YEAR:
+#   PRICE / OTHER TEXT
+#
+# UPDATE:
+#   MUST BE FINAL NON-EMPTY LINE
+# ============================================================
+
+def movies_name_parse(text):
+
+    lines = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip()
+    ]
+
+    if len(lines) < 2:
+        return None
+
+    update_mode = False
+
+    # UPDATE only works when it is the last line.
+
+    if lines[-1].casefold() == "update":
+
+        update_mode = True
+        lines.pop()
+
+    if len(lines) < 2:
+        return None
+
+    admin_title = lines[0]
+
+    if not admin_title:
+        return None
+
+    year_pattern = re.compile(
+        r"^(.+?)\s*-\s*((?:18|19|20|21)\d{2})$"
+    )
+
+    original_title = None
+    release_year = None
+    original_index = None
+
+    for index in range(1, len(lines)):
+
+        match = year_pattern.match(
+            lines[index]
+        )
+
+        if match:
+
+            original_title = match.group(1).strip()
+
+            release_year = int(match.group(2))
+
+            original_index = index
+
+            break
+
+    if not original_title or not release_year:
+        return None
+
+    # Lines before original title are actors.
+    # Price and other lines after the year are ignored.
+
+    actor_lines = lines[1:original_index]
+
+    lead_actors = (
+        "\n".join(actor_lines).strip()
+        if actor_lines
+        else None
+    )
+
+    return {
+
+        "admin_title": admin_title,
+
+        "original_title": original_title,
+
+        "release_year": release_year,
+
+        "lead_actors": lead_actors,
+
+        "update_mode": update_mode
+
+    }
+
+
+# ============================================================
+# FIND EXACT MOVIE AND POSTER
+#
+# READ ONLY:
+#   items
+#   series
+#
+# POSTER:
+#   series.file_id = items.file_id
+#
+# SAME GROUP KEY = ONE MOVIE
+# DIFFERENT GROUP KEYS = DIFFERENT MOVIES
+# ============================================================
+
+def movies_name_find_candidates(admin_title):
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_conn()
+        cur = conn.cursor()
+
+        normalized_title = movies_name_normalize(
+            admin_title
+        )
+
+        cur.execute(
+            """
+            SELECT
+                i.id,
+                i.group_key,
+                i.title,
+                s.poster_file_id
+
+            FROM items i
+
+            LEFT JOIN series s
+                ON s.file_id = i.file_id
+
+            WHERE
+                LOWER(
+                    REGEXP_REPLACE(
+                        BTRIM(i.title),
+                        '[[:space:]]+',
+                        ' ',
+                        'g'
+                    )
+                ) = LOWER(%s)
+
+            ORDER BY i.id ASC
+            """,
+            (normalized_title,)
+        )
+
+        rows = cur.fetchall()
+
+        if not rows:
+
+            return {
+                "status": "not_found",
+                "candidates": []
+            }
+
+        groups = {}
+
+        missing_group_key = False
+
+        for (
+            item_id,
+            group_key,
+            db_title,
+            poster_file_id
+        ) in rows:
+
+            # Final exact comparison.
+
+            if (
+                movies_name_normalize(db_title)
+                != normalized_title
+            ):
+                continue
+
+            if (
+                not group_key
+                or not str(group_key).strip()
+            ):
+
+                missing_group_key = True
+                continue
+
+            key = str(group_key)
+
+            if key not in groups:
+
+                groups[key] = {
+
+                    "group_key": key,
+
+                    "title": db_title,
+
+                    "poster_file_id": poster_file_id,
+
+                    "item_ids": [item_id]
+
+                }
+
+            else:
+
+                if item_id not in groups[key]["item_ids"]:
+
+                    groups[key]["item_ids"].append(
+                        item_id
+                    )
+
+                if (
+                    not groups[key]["poster_file_id"]
+                    and poster_file_id
+                ):
+
+                    groups[key]["poster_file_id"] = (
+                        poster_file_id
+                    )
+
+        # Do not guess when matching items
+        # have missing group keys.
+
+        if missing_group_key:
+
+            return {
+
+                "status": "missing_group_key",
+
+                "candidates": []
+
+            }
+
+        candidates = list(groups.values())
+
+        if not candidates:
+
+            return {
+
+                "status": "not_found",
+
+                "candidates": []
+
+            }
+
+        if len(candidates) > 1:
+
+            return {
+
+                "status": "duplicate",
+
+                "candidates": candidates,
+
+                "count": len(candidates)
+
+            }
+
+        return {
+
+            "status": "success",
+
+            "group_key": candidates[0]["group_key"],
+
+            "candidates": candidates
+
+        }
+
+    except Exception as e:
+
+        print(
+            "❌ ITEMS / SERIES SEARCH ERROR:",
+            repr(e)
+        )
+
+        return {
+
+            "status": "database_error",
+
+            "candidates": [],
+
+            "error": str(e)
+
+        }
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# SAVE / UPDATE MOVIES_NAME
+#
+# INSERT:
+#   ONLY WHEN UPDATE IS ABSENT
+#   EXISTING RECORD IS REJECTED
+#
+# UPDATE:
+#   ONLY WHEN FINAL UPDATE MARKER EXISTS
+#   EXISTING RECORD MUST BE FOUND
+#
+# OLD ACTORS ARE PRESERVED IF OMITTED
+# ============================================================
+
+def movies_name_save(
+    group_key,
+    original_title,
+    release_year,
+    lead_actors,
+    update_mode=False
+):
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+
+        # ================= UPDATE MODE =================
+
+        if update_mode:
+
+            cur.execute(
+                """
+                UPDATE movies_name
+
+                SET
+                    original_title = %s,
+
+                    release_year = %s,
+
+                    lead_actors = COALESCE(
+                        %s,
+                        lead_actors
+                    )
+
+                WHERE group_key = %s
+
+                RETURNING group_key
+                """,
+                (
+                    original_title,
+                    release_year,
+                    lead_actors,
+                    group_key
+                )
+            )
+
+            updated = cur.fetchone()
+
+            if not updated:
+
+                conn.rollback()
+
+                return {
+                    "status": "update_not_found"
+                }
+
+            conn.commit()
+
+            return {
+                "status": "updated"
+            }
+
+        # ================= INSERT MODE =================
+
+        cur.execute(
+            """
+            INSERT INTO movies_name (
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+
+            VALUES (%s, %s, %s, %s)
+
+            ON CONFLICT (group_key)
+            DO NOTHING
+
+            RETURNING group_key
+            """,
+            (
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+        )
+
+        inserted = cur.fetchone()
+
+        if not inserted:
+
+            conn.rollback()
+
+            return {
+                "status": "already_exists"
+            }
+
+        conn.commit()
+
+        return {
+            "status": "inserted"
+        }
+
+    except Exception as e:
+
+        if conn:
+            conn.rollback()
+
+        print(
+            "❌ MOVIES_NAME SAVE ERROR:",
+            repr(e)
+        )
+
+        return {
+
+            "status": "database_error",
+
+            "error": str(e)
+
+        }
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# PROCESS SELECTED MOVIE
+# ============================================================
+
+def movies_name_process_selected(
+    item,
+    movie_data,
+    group_key
+):
+
+    result = movies_name_save(
+
+        group_key=group_key,
+
+        original_title=movie_data["original_title"],
+
+        release_year=movie_data["release_year"],
+
+        lead_actors=movie_data["lead_actors"],
+
+        update_mode=movie_data["update_mode"]
+
+    )
+
+    status = result["status"]
+
+    if status == "inserted":
+
+        action = "INSERTED"
+
+    elif status == "updated":
+
+        action = "UPDATED"
+
+    elif status == "already_exists":
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "DUPLICATE RECORD.\n"
+                "This group_key already exists.\n"
+                "Nothing was changed.\n"
+                "Use UPDATE as the final caption line."
+            )
+
+        }
+
+    elif status == "update_not_found":
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "UPDATE REJECTED.\n"
+                "No existing movies_name record was found.\n"
+                "No new record was created."
+            )
+
+        }
+
+    else:
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "DATABASE ERROR:\n"
+                + result.get("error", "Unknown error")
+            )
+
+        }
+
+    return {
+
+        "success": True,
+
+        "action": action,
+
+        "group_key": group_key,
+
+        "admin_title": movie_data["admin_title"]
+
+    }
+
+
+# ============================================================
+# ERROR REPORT
+# ============================================================
+
+def movies_name_send_error(item, index, reason):
+
+    try:
+
+        caption = (
+            f"❌ MOVIE ERROR\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"Item: {index}\n\n"
+            f"Reason:\n{reason}"
+        )
+
+        photo = item.get("photo_file_id")
+
+        if photo:
+
+            bot.send_photo(
+
+                MOVIES_NAME,
+
+                photo,
+
+                caption=caption,
+
+                parse_mode=None
+
+            )
+
+        else:
+
+            bot.send_message(
+
+                MOVIES_NAME,
+
+                caption + "\n\n" + item.get(
+                    "text",
+                    ""
+                )[:1500],
+
+                parse_mode=None
+
+            )
+
+    except Exception as e:
+
+        print(
+            "❌ ERROR REPORT FAILED:",
+            repr(e)
+        )
+
+
+# ============================================================
+# PROGRESS
+# ============================================================
+
+def movies_name_update_progress(active):
+
+    try:
+
+        bot.edit_message_text(
+
+            f"⏳ Work done "
+            f"{active['index']}/{active['total']}",
+
+            MOVIES_NAME,
+
+            active["progress_message_id"],
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "⚠️ PROGRESS UPDATE ERROR:",
+            repr(e)
+        )
+
+
+# ============================================================
+# KEYBOARD
+#
+# ROW 1: YES | NEXT
+# ROW 2: BACK | NO
+# ============================================================
+
+def movies_name_selection_keyboard(token):
+
+    kb = InlineKeyboardMarkup()
+
+    kb.row(
+
+        InlineKeyboardButton(
+            "Yes ✅",
+            callback_data=f"mn:yes:{token}"
+        ),
+
+        InlineKeyboardButton(
+            "Next ➡️",
+            callback_data=f"mn:next:{token}"
+        )
+
+    )
+
+    kb.row(
+
+        InlineKeyboardButton(
+            "↖️ Back",
+            callback_data=f"mn:back:{token}"
+        ),
+
+        InlineKeyboardButton(
+            "No ❌",
+            callback_data=f"mn:no:{token}"
+        )
+
+    )
+
+    return kb
+
+
+# ============================================================
+# SHOW POSTER / CANDIDATE
+# ============================================================
+
+def movies_name_show_candidate(active):
+
+    candidates = active["candidates"]
+
+    page = active["page"]
+
+    candidate = candidates[page]
+
+    total = len(candidates)
+
+    caption = (
+
+        "⚠️ AN SAMU FINA-FINAI MASU SUNA IRI DAYA\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"Admin title: {active['movie_data']['admin_title']}\n\n"
+
+        f"Candidate: {page + 1}/{total}\n\n"
+
+        f"Group Key:\n{candidate['group_key']}\n\n"
+
+        "Shin wannan ne fim ɗin da kake nufi?\n\n"
+
+        "Yes = Zaɓi wannan fim\n"
+        "Next = Fim na gaba\n"
+        "Back = Fim na baya\n"
+        "No = Soke dukkan batch ɗin"
+
+    )
+
+    keyboard = movies_name_selection_keyboard(
+        active["token"]
+    )
+
+    photo = candidate.get("poster_file_id")
+
+    old_message_id = active.get(
+        "selection_message_id"
+    )
+
+    # ================= POSTER AVAILABLE =================
+
+    if photo:
+
+        if old_message_id:
+
+            try:
+
+                bot.edit_message_media(
+
+                    media=InputMediaPhoto(
+                        media=photo,
+                        caption=caption
+                    ),
+
+                    chat_id=MOVIES_NAME,
+
+                    message_id=old_message_id,
+
+                    reply_markup=keyboard
+
+                )
+
+                return
+
+            except Exception as e:
+
+                print(
+                    "⚠️ POSTER EDIT ERROR:",
+                    repr(e)
+                )
+
+                try:
+
+                    bot.delete_message(
+                        MOVIES_NAME,
+                        old_message_id
+                    )
+
+                except:
+                    pass
+
+        msg = bot.send_photo(
+
+            MOVIES_NAME,
+
+            photo,
+
+            caption=caption,
+
+            parse_mode=None,
+
+            reply_markup=keyboard
+
+        )
+
+    # ================= POSTER NOT AVAILABLE =================
+
+    else:
+
+        text = (
+            caption
+            + "\n\n⚠️ Ba a samu poster ta series.file_id ba."
+            + "\nBa za a iya tabbatar da wannan fim ta hoto ba."
+        )
+
+        if old_message_id:
+
+            try:
+
+                bot.edit_message_text(
+
+                    text,
+
+                    MOVIES_NAME,
+
+                    old_message_id,
+
+                    reply_markup=keyboard,
+
+                    parse_mode=None
+
+                )
+
+                return
+
+            except:
+                pass
+
+        msg = bot.send_message(
+
+            MOVIES_NAME,
+
+            text,
+
+            parse_mode=None,
+
+            reply_markup=keyboard
+
+        )
+
+    active["selection_message_id"] = msg.message_id
+
+
+# ============================================================
+# FINISH BATCH
+# ============================================================
+
+def movies_name_finish_batch(token):
+
+    global MOVIES_NAME_PROCESSING
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    try:
+
+        bot.send_message(
+
+            MOVIES_NAME,
+
+            (
+                "🏁 MOVIES BATCH COMPLETED\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📦 Total: {active['total']}\n"
+                f"✅ Successful: {active['successful']}\n"
+                f"🆕 New records: {active['inserted']}\n"
+                f"🔄 Updated records: {active['updated']}\n"
+                f"❌ Failed: {active['failed']}\n\n"
+                "All items have been processed."
+            ),
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "❌ FINAL REPORT ERROR:",
+            repr(e)
+        )
+
+    finally:
+
+        with MOVIES_NAME_LOCK:
+
+            MOVIES_NAME_ACTIVE.pop(token, None)
+
+            MOVIES_NAME_PROCESSING = False
+
+        print(
+            "✅ MOVIES BATCH FINISHED"
+        )
+
+
+# ============================================================
+# PROCESS NEXT ITEM IN BATCH
+# ============================================================
+
+def movies_name_process_next(token):
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    try:
+
+        while active["index"] < active["total"]:
+
+            if token not in MOVIES_NAME_ACTIVE:
+                return
+
+            index = active["index"]
+
+            item = active["batch"][index]
+
+            try:
+
+                # ================= PARSE =================
+
+                movie_data = movies_name_parse(
+                    item.get("text", "")
+                )
+
+                if not movie_data:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        (
+                            "INVALID CAPTION FORMAT.\n\n"
+                            "Expected:\n"
+                            "Admin title\n"
+                            "Optional actors\n"
+                            "Original title - YEAR\n"
+                            "Optional price / extra lines\n"
+                            "Optional final UPDATE"
+                        )
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                # ================= SEARCH MAIN DATABASE =================
+
+                match = movies_name_find_candidates(
+                    movie_data["admin_title"]
+                )
+
+                status = match["status"]
+
+                if status == "not_found":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "MOVIE NOT FOUND IN ITEMS. Exact title match failed."
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                if status == "missing_group_key":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "Matching item has a missing group_key. Saving rejected."
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                if status == "database_error":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "ITEMS / SERIES DATABASE ERROR:\n"
+                        + match.get("error", "")
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                # ================= MULTIPLE GROUP KEYS =================
+
+                if status == "duplicate":
+
+                    active["current_item"] = item
+
+                    active["movie_data"] = movie_data
+
+                    active["candidates"] = match["candidates"]
+
+                    active["page"] = 0
+
+                    active["waiting_selection"] = True
+
+                    movies_name_show_candidate(active)
+
+                    print(
+                        "⚠️ ADMIN SELECTION REQUIRED:",
+                        movie_data["admin_title"]
+                    )
+
+                    return
+
+                # ================= ONE GROUP KEY =================
+
+                group_key = match["group_key"]
+
+                result = movies_name_process_selected(
+
+                    item,
+
+                    movie_data,
+
+                    group_key
+
+                )
+
+                if result["success"]:
+
+                    active["successful"] += 1
+
+                    if result["action"] == "INSERTED":
+
+                        active["inserted"] += 1
+
+                    elif result["action"] == "UPDATED":
+
+                        active["updated"] += 1
+
+                    print(
+                        "✅ MOVIE SAVED:",
+                        result["action"],
+                        group_key
+                    )
+
+                else:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        result["reason"]
+
+                    )
+
+                active["index"] += 1
+
+                movies_name_update_progress(active)
+
+            except Exception as e:
+
+                active["failed"] += 1
+
+                movies_name_send_error(
+
+                    item,
+
+                    index + 1,
+
+                    "UNEXPECTED ERROR:\n" + repr(e)
+
+                )
+
+                active["index"] += 1
+
+                movies_name_update_progress(active)
+
+        movies_name_finish_batch(token)
+
+    except Exception as e:
+
+        print(
+            "🔥 BATCH PROCESSING ERROR:",
+            repr(e)
+        )
+
+        movies_name_finish_batch(token)
+
+
+# ============================================================
+# CANCEL ENTIRE BATCH
+# ============================================================
+
+def movies_name_cancel_batch(token):
+
+    global MOVIES_NAME_PROCESSING
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    remaining = (
+        active["total"] - active["index"]
+    )
+
+    with MOVIES_NAME_LOCK:
+
+        MOVIES_NAME_ACTIVE.pop(token, None)
+
+        MOVIES_NAME_BATCH.clear()
+
+        MOVIES_NAME_PROCESSING = False
+
+    try:
+
+        bot.send_message(
+
+            MOVIES_NAME,
+
+            (
+                "🚫 MOVIES BATCH CANCELLED\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Admin cancelled the operation.\n\n"
+                f"Remaining items discarded: {remaining}\n"
+                "No further processing will continue."
+            ),
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "❌ CANCEL MESSAGE ERROR:",
+            repr(e)
+        )
+
+    print(
+        "🚫 MOVIES BATCH CANCELLED"
+    )
+
+
+# ============================================================
+# CALLBACK HANDLER
+# YES / NEXT / BACK / NO
+# ============================================================
+
+@bot.callback_query_handler(
+    func=lambda c: (
+        c.data
+        and c.data.startswith("mn:")
+    )
+)
+def movies_name_selection_callback(c):
+
+    try:
+
+        # ================= ADMIN SECURITY =================
+
+        if c.from_user.id not in ADMINS:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "⛔ Ba ka da izinin yin wannan aikin.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        # ================= CHANNEL SECURITY =================
+
+        if (
+            not c.message
+            or c.message.chat.id != MOVIES_NAME
+        ):
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Invalid channel.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        parts = c.data.split(":")
+
+        if len(parts) != 3:
+            return
+
+        action = parts[1]
+
+        token = parts[2]
+
+        active = MOVIES_NAME_ACTIVE.get(token)
+
+        if not active:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Wannan aikin ya ƙare ko an soke shi.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        if not active.get("waiting_selection"):
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Babu zaɓin da ake jira.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        # ================= NEXT =================
+
+        if action == "next":
+
+            if (
+                active["page"]
+                >= len(active["candidates"]) - 1
+            ):
+
+                bot.answer_callback_query(
+
+                    c.id,
+
+                    "❌ Babu wani fim a page din gaba!",
+
+                    show_alert=True
+
+                )
+
+                return
+
+            active["page"] += 1
+
+            movies_name_show_candidate(active)
+
+            bot.answer_callback_query(
+                c.id,
+                "An buɗe fim na gaba."
+            )
+
+            return
+
+        # ================= BACK =================
+
+        if action == "back":
+
+            if active["page"] <= 0:
+
+                bot.answer_callback_query(
+
+                    c.id,
+
+                    "❌ Babu wani fim a page din baya!",
+
+                    show_alert=True
+
+                )
+
+                return
+
+            active["page"] -= 1
+
+            movies_name_show_candidate(active)
+
+            bot.answer_callback_query(
+                c.id,
+                "An koma fim na baya."
+            )
+
+            return
+
+        # ================= NO =================
+
+        if action == "no":
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "An soke batch ɗin.",
+
+                show_alert=True
+
+            )
+
+            movies_name_cancel_batch(token)
+
+            return
+
+        # ================= YES =================
+
+        if action == "yes":
+
+            # Prevent double-clicks.
+
+            active["waiting_selection"] = False
+
+            candidate = active["candidates"][
+                active["page"]
+            ]
+
+            group_key = candidate["group_key"]
+
+            item = active["current_item"]
+
+            movie_data = active["movie_data"]
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Ana adana fim ɗin da ka zaɓa..."
+
+            )
+
+            try:
+
+                result = movies_name_process_selected(
+
+                    item,
+
+                    movie_data,
+
+                    group_key
+
+                )
+
+                if result["success"]:
+
+                    active["successful"] += 1
+
+                    if result["action"] == "INSERTED":
+
+                        active["inserted"] += 1
+
+                    elif result["action"] == "UPDATED":
+
+                        active["updated"] += 1
+
+                    print(
+                        "✅ ADMIN SELECTED:",
+                        group_key
+                    )
+
+                else:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        active["index"] + 1,
+
+                        result["reason"]
+
+                    )
+
+            except Exception as e:
+
+                active["failed"] += 1
+
+                movies_name_send_error(
+
+                    item,
+
+                    active["index"] + 1,
+
+                    "SELECTION SAVE ERROR:\n" + repr(e)
+
+                )
+
+            # ================= NEXT BATCH ITEM =================
+
+            active["index"] += 1
+
+            active["current_item"] = None
+
+            active["movie_data"] = None
+
+            active["candidates"] = []
+
+            active["page"] = 0
+
+            active["selection_message_id"] = None
+
+            movies_name_update_progress(active)
+
+            threading.Thread(
+
+                target=movies_name_process_next,
+
+                args=(token,),
+
+                daemon=True
+
+            ).start()
+
+            return
+
+    except Exception as e:
+
+        print(
+            "🔥 MOVIES CALLBACK ERROR:",
+            repr(e)
+        )
+
+        try:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "An samu kuskuren system.",
+
+                show_alert=True
+
+            )
+
+        except:
+            pass
+
+
+# ============================================================
+# PRIVATE CHANNEL HANDLER
+# PHOTO / TEXT COLLECTION
+# WAIT FOR DONE
+# ============================================================
+
+@bot.channel_post_handler(
+    content_types=["photo", "text"]
+)
+def movies_name_channel_handler(m):
+
+    global MOVIES_NAME_PROCESSING
+
+    try:
+
+        # ================= CHANNEL CHECK =================
+
+        if m.chat.id != MOVIES_NAME:
+            return
+
+        # ================= ADMIN CHECK =================
+
+        if not movies_name_is_admin(m):
+            return
+
+        # ================= READ INPUT =================
+
+        if m.content_type == "photo":
+
+            incoming_text = m.caption or ""
+
+            photo_file_id = m.photo[-1].file_id
+
+        elif m.content_type == "text":
+
+            incoming_text = m.text or ""
+
+            photo_file_id = None
+
+        else:
+            return
+
+        # ================= DONE COMMAND =================
+
+        if (
+            m.content_type == "text"
+            and incoming_text.strip().casefold() == "done"
+        ):
+
+            with MOVIES_NAME_LOCK:
+
+                if MOVIES_NAME_PROCESSING:
+
+                    bot.send_message(
+
+                        MOVIES_NAME,
+
+                        "⚠️ Another batch is currently processing.",
+
+                        parse_mode=None
+
+                    )
+
+                    return
+
+                if not MOVIES_NAME_BATCH:
+
+                    bot.send_message(
+
+                        MOVIES_NAME,
+
+                        "⚠️ No movies waiting for processing.",
+
+                        parse_mode=None
+
+                    )
+
+                    return
+
+                batch = list(MOVIES_NAME_BATCH)
+
+                MOVIES_NAME_BATCH.clear()
+
+                MOVIES_NAME_PROCESSING = True
+
+                token = uuid.uuid4().hex[:10]
+
+                progress = bot.send_message(
+
+                    MOVIES_NAME,
+
+                    f"⏳ Work done 0/{len(batch)}",
+
+                    parse_mode=None
+
+                )
+
+                MOVIES_NAME_ACTIVE[token] = {
+
+                    "token": token,
+
+                    "batch": batch,
+
+                    "index": 0,
+
+                    "total": len(batch),
+
+                    "successful": 0,
+
+                    "failed": 0,
+
+                    "inserted": 0,
+
+                    "updated": 0,
+
+                    "progress_message_id": progress.message_id,
+
+                    "waiting_selection": False,
+
+                    "current_item": None,
+
+                    "movie_data": None,
+
+                    "candidates": [],
+
+                    "page": 0,
+
+                    "selection_message_id": None
+
+                }
+
+            threading.Thread(
+
+                target=movies_name_process_next,
+
+                args=(token,),
+
+                daemon=True
+
+            ).start()
+
+            return
+
+        # ================= BLOCK WHILE PROCESSING =================
+
+        with MOVIES_NAME_LOCK:
+
+            if MOVIES_NAME_PROCESSING:
+
+                bot.send_message(
+
+                    MOVIES_NAME,
+
+                    "⚠️ Ana sarrafa batch na yanzu. Jira ya gama.",
+
+                    parse_mode=None
+
+                )
+
+                return
+
+            MOVIES_NAME_BATCH.append({
+
+                "message_id": m.message_id,
+
+                "photo_file_id": photo_file_id,
+
+                "text": incoming_text,
+
+                "content_type": m.content_type
+
+            })
+
+            current_total = len(
+                MOVIES_NAME_BATCH
+            )
+
+        # Silent collection until DONE.
+
+        print(
+            f"📥 MOVIES_NAME COLLECTED: {current_total}"
+        )
+
+    except Exception as e:
+
+        print(
+            "🔥 MOVIES_NAME CHANNEL HANDLER ERROR:",
+            repr(e)
+        )
+
+# ============================================================
+# END OF MOVIE ORIGINAL NAME SYSTEM
+# ============================================================
+
+
+
+# BOT 1 — VIDEO RECEIVER SYSTEM
+# PRIVATE DM ONLY
+# VIDEO ONLY — NO IMAGE SYSTEM YET
+# 50MB LIMIT
+# ADULT CONTENT CAPTION CHECK
+# DONT_TALK CHAT PROTECTION
+# ADMIN ADD-MOVIE SYSTEM PROTECTED
+# CLIP GROUP INVITE BUTTON
+# ============================================================
+
+import os
+import re
+import logging
+import threading
+
+from datetime import datetime, timezone
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+CLIP_MAX_SIZE = 50 * 1024 * 1024
+
+
+# Admin must remain unaffected by this system.
+CLIP_ADMIN_ID = int(ADMIN_ID)
+
+_CLIP_LINK_LOCK = threading.RLock()
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def clip_is_private_user(message):
+
+    if not message or not message.chat:
+        return False
+
+    if message.chat.id in DONT_TALK:
+        return False
+
+    if message.chat.type != "private":
+        return False
+
+    if not message.from_user:
+        return False
+
+    if message.from_user.is_bot:
+        return False
+
+    # Protect admin and existing admin handlers.
+    if int(message.from_user.id) == CLIP_ADMIN_ID:
+        return False
+
+    return True
+
+
+def clip_get_user_name(user):
+
+    parts = [
+        getattr(user, "first_name", "") or "",
+        getattr(user, "last_name", "") or ""
+    ]
+
+    return " ".join(
+        item.strip()
+        for item in parts
+        if item.strip()
+    ) or "Unknown"
+
+
+def clip_get_user_tag(user):
+
+    username = getattr(user, "username", None)
+
+    return f"@{username}" if username else "Babu username"
+
+
+def clip_get_video_info(message):
+
+    if message.video:
+
+        item = message.video
+
+        return {
+            "file_id": item.file_id,
+            "file_unique_id": item.file_unique_id,
+            "file_size": int(item.file_size or 0),
+            "file_name": None,
+            "mime_type": item.mime_type or "video/mp4",
+            "file_type": "video"
+        }
+
+    if message.document:
+
+        item = message.document
+
+        mime = (item.mime_type or "").lower()
+
+        if not mime.startswith("video/"):
+            return None
+
+        return {
+            "file_id": item.file_id,
+            "file_unique_id": item.file_unique_id,
+            "file_size": int(item.file_size or 0),
+            "file_name": item.file_name,
+            "mime_type": item.mime_type,
+            "file_type": "document_video"
+        }
+
+    return None
+
+
+def clip_format_size(size):
+
+    return f"{int(size or 0) / (1024 * 1024):.2f} MB"
+
+
+# ============================================================
+# ADULT CONTENT CAPTION CHECK
+# ============================================================
+
+CLIP_ADULT_KEYWORDS = [
+
+    # English
+    "porn",
+    "pornography",
+    "xxx",
+    "sex film",
+    "sex video",
+    "adult video",
+    "adult movie",
+    "nude",
+    "nudity",
+    "erotic",
+    "hentai",
+    "sexual content",
+    "18+ adult",
+
+    # Hausa
+    "batsa",
+    "finafinan batsa",
+    "fim din batsa",
+    "bidiyon batsa",
+    "tsiraici",
+    "tsiraici",
+    "lalata",
+]
+
+
+def clip_is_adult_caption(caption):
+
+    caption = (caption or "").lower()
+
+    normalized = re.sub(
+        r"[\W_]+",
+        " ",
+        caption
+    )
+
+    for keyword in CLIP_ADULT_KEYWORDS:
+
+        keyword = keyword.lower()
+
+        if keyword in normalized:
+            return True
+
+    return False
+
+
+# ============================================================
+# REPORT ADULT CONTENT TO ADMIN REPORT CHANNEL
+# ============================================================
+
+def clip_send_adult_report(message, video_info):
+
+    user = message.from_user
+
+    full_name = clip_get_user_name(user)
+    username = clip_get_user_tag(user)
+
+    caption = (
+        "🚨 VIDEO CONTENT REPORT\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"User Full Name: {full_name}\n"
+        f"Username: {username}\n"
+        f"User ID: {user.id}\n"
+        f"Chat ID: {message.chat.id}\n"
+        f"Message ID: {message.message_id}\n"
+        f"Video Size: {clip_format_size(video_info['file_size'])}\n"
+        f"File Name: {video_info['file_name'] or 'Unknown'}\n"
+        f"File Unique ID: {video_info['file_unique_id']}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"User Caption:\n{message.caption or 'No caption'}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Report Time: {datetime.now(timezone.utc).isoformat()}"
+    )
+
+    try:
+
+        # Send the actual video with its report details.
+        bot.copy_message(
+            chat_id=AD_REPORT,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            caption=caption[:1024]
+        )
+
+    except Exception:
+
+        logging.exception(
+            "CLIP ADULT REPORT VIDEO COPY FAILED"
+        )
+
+        # Still send the report details if video copy fails.
+        bot.send_message(
+            AD_REPORT,
+            caption[:3900]
+        )
+
+
+# ============================================================
+# ADULT CONTENT RESPONSE
+# ============================================================
+
+def clip_reply_adult_content(message):
+
+    bot.reply_to(
+        message,
+        "Anan muna siyar da fina-finan da aka fassara zuwa harshen Hausa kawai.\n"
+        "Bamu da alaka da fina-finan batsa."
+    )
+
+
+# ============================================================
+# GET CLIP GROUP INVITE LINK
+# ============================================================
+
+def clip_create_group_invite(user_id):
+
+    with _CLIP_LINK_LOCK:
+
+        try:
+
+            invite = bot.create_chat_invite_link(
+                chat_id=CLIP_CHANNEL_VIDEO,
+                name=f"clip-user-{user_id}",
+                member_limit=1
+            )
+
+            return invite.invite_link
+
+        except Exception:
+
+            logging.exception(
+                "CLIP GROUP INVITE FAILED — USING GROUP_MEMBER"
+            )
+
+            return GROUP_MEMBER
+
+
+# ============================================================
+# SEND GROUP BUTTON TO USER
+# ============================================================
+
+def clip_send_group_button(message):
+
+    user_id = int(message.from_user.id)
+
+    invite_link = clip_create_group_invite(
+        user_id
+    )
+
+    keyboard = InlineKeyboardMarkup()
+
+    keyboard.add(
+        InlineKeyboardButton(
+            "🎬 SHIGA GROUP KA AIKA VIDEO",
+            url=invite_link
+        )
+    )
+
+    bot.reply_to(
+        message,
+        "Wannan short video ka tura min shi a wannan group idan kana son Full dinsa\n"
+        "Zan binciko maka shi\n"
+        "Ga Group din nawa\n"
+        "👇👇👇👇👇",
+        reply_markup=keyboard
+    )
+
+
+# ============================================================
+# MAIN VIDEO RECEIVER
+# PRIVATE USERS ONLY
+# ============================================================
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda message: clip_is_private_user(message)
+)
+def bot1_clip_video_receiver(message):
+    """
+    Private-only flow:
+    user DM -> Bot 1 copies video to CLIP_CHANNEL_VIDEO -> save copied
+    group message IDs in All Chat DB -> Bot 2 processes that group message.
+    """
+    video_info = group_clip_get_video(message)
+    if not video_info:
+        return
+
+    if video_info["file_size"] <= 0:
+        bot.reply_to(message, "❌ Ba a iya karanta girman bidiyon ba.")
+        return
+
+    if video_info["file_size"] > CLIP_MAX_SIZE:
+        bot.reply_to(
+            message,
+            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\n\n"
+            "Rage bidiyon ka turo minti kadan daga ciki😊\n\n"
+            "Sorry, the video you sent is larger than my 50MB limit.😔\n\n"
+            "Please trim it to a shorter clip and send it again.😊"
+        )
+        return
+
+    if group_clip_is_adult_caption(message.caption or ""):
+        try:
+            # Report directly from the user's private message.
+            clip_send_adult_report(message, video_info)
+        except Exception:
+            logging.exception("PRIVATE ADULT VIDEO REPORT FAILED")
+        clip_reply_adult_content(message)
+        return
+
+    copied = None
+    ack_message = None
+    try:
+        # Copy (not forward) so the customer identity is not exposed in Group 1.
+        copied = bot.copy_message(
+            chat_id=CLIP_CHANNEL_VIDEO,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
+        )
+        group_message_id = int(copied.message_id)
+
+        ack_message = bot.send_message(
+            message.chat.id,
+            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
+            "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
+            parse_mode="HTML",
+            reply_to_message_id=message.message_id
+        )
+
+        task_id = group_clip_create_task(
+            message,
+            video_info,
+            ack_message,
+            source_chat_id=CLIP_CHANNEL_VIDEO,
+            source_message_id=group_message_id
+        )
+        if not task_id:
+            try:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, group_message_id)
+            except Exception:
+                logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
+            bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
+            return
+
+        logging.info(
+            "PRIVATE VIDEO COPIED TO GROUP 1 AND TASK CREATED: user=%s task=%s group_message=%s",
+            message.from_user.id, task_id, group_message_id
+        )
+
+        # Preserve the existing pending-order limit behavior.
+        try:
+            if group_clip_pending_count(message.from_user.id) >= 10:
+                group_clip_send_pending_block(message, task_id)
+                try:
+                    bot.delete_message(message.chat.id, message.message_id)
+                except Exception:
+                    logging.exception("PENDING LIMIT ORIGINAL VIDEO DELETE FAILED")
+                try:
+                    bot.delete_message(message.chat.id, ack_message.message_id)
+                except Exception:
+                    logging.exception("PENDING LIMIT ACK DELETE FAILED")
+                return
+        except Exception:
+            logging.exception("PENDING ORDER LIMIT CHECK FAILED")
+
+    except Exception as error:
+        logging.exception("PRIVATE VIDEO -> GROUP 1 -> TASK FLOW FAILED")
+        # Remove the submitted video and its temporary acknowledgement before
+        # displaying the final failure notice.
+        try:
+            bot.delete_message(message.chat.id, message.message_id)
+        except Exception:
+            logging.exception("PRIVATE VIDEO FAILURE ORIGINAL DELETE FAILED")
+        if ack_message:
+            try:
+                bot.delete_message(message.chat.id, ack_message.message_id)
+            except Exception:
+                logging.exception("PRIVATE VIDEO FAILURE ACK DELETE FAILED")
+        try:
+            bot.send_message(
+                message.chat.id,
+                "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
+            )
+        except Exception:
+            logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
+
+        # Remove the relay copy if task creation failed, to avoid orphaned clips.
+        if copied is not None:
+            try:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
+            except Exception:
+                logging.exception("ORPHANED GROUP VIDEO CLEANUP FAILED")
+        logging.error("PRIVATE VIDEO FLOW ERROR: %s", str(error))
+        return
+
+# ============================================================
+# END OF FILE 1
+# Paste FILE 2 immediately below this file in the same Python module.
+# FILE 2 is a continuation of this file and uses its existing globals/helpers.
+# ============================================================
+
+
 
 
 
