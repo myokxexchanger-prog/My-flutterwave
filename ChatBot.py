@@ -4111,6 +4111,10 @@ _CHANGE_MOVIE_LOCK = threading.Lock()
 _AI_REVIEW_SESSIONS = {}       # operator_id -> active task session
 _AI_REVIEW_TASK_LOCKS = {}     # task_id -> operator_id
 _AI_REVIEW_LOCK = threading.RLock()
+# FUTURE EXTENSION BOUNDARY:
+# The planned Akwai/Babu-to-order workflow must use its own callback prefixes,
+# session registry, and task locks. It may reuse existing order/payment/delivery
+# helpers, but must not take over Change Movie or AI review handlers.
 
 # Debug-to-admin system removed. Calls remain harmless for compatibility.
 def group_clip_debug(*args, **kwargs):
@@ -4629,61 +4633,149 @@ def group_clip_select_movie_group(group_rows, item_rows):
 # 14. CREATE ORDER — ALL CHAT DB
 # ============================================================
 def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_year):
+    """
+    Create/reuse an AI movie order only for the exact task that produced it.
+    An unpaid order from another task must NEVER be reused, even when the
+    same user requests the same movie group again.
+    """
+    if not task_id:
+        raise ValueError("AI task_id babu — ba za a iya kirkirar order ba.")
+
+    user_id = int(user_id)
+    task_id = str(task_id)
+
     selected_items = sorted(selected_movie["items"],key=lambda x:int(x["id"]))
     if not selected_items:
         raise ValueError("Selected movie group has no file_id.")
+
     first_item = selected_items[0]
     total = int(first_item.get("price") or 0)
     if total <= 0:
         raise ValueError("Farashin fim bai dace ba.")
+
     group_key = str(selected_movie["group_key"])
     conn = get_all_chat_db_conn()
     cur = None
+
     try:
         cur = conn.cursor()
-        # Reuse the user's existing unpaid order for this exact movie group.
+
+        # Lock and validate the source task first. This also serializes
+        # concurrent order creation attempts for the same task.
         cur.execute("""
-            SELECT id,amount,task_id FROM bot_order
-            WHERE user_id=%s AND group_key=%s AND paid=0
-            ORDER BY created_at DESC LIMIT 1
-        """,(int(user_id),group_key))
-        existing = cur.fetchone()
-        if existing:
-            order_id, old_amount, old_task_id = str(existing[0]), int(existing[1]), str(existing[2])
+            SELECT user_id
+            FROM tasks
+            WHERE task_id=%s
+            FOR UPDATE
+        """,(task_id,))
+        task_row = cur.fetchone()
+
+        if not task_row:
+            raise ValueError("Ba a samu task_id a tasks ba; an hana kirkirar order.")
+
+        if task_row[0] is None or int(task_row[0]) != user_id:
+            raise ValueError("Task din ba na wannan user_id ba ne; an hana kirkirar order.")
+
+        # Reuse is allowed ONLY when the existing order belongs to this
+        # exact task, this user, and this same movie group.
+        cur.execute("""
+            SELECT id,amount,paid,group_key
+            FROM bot_order
+            WHERE task_id=%s AND user_id=%s
+            ORDER BY created_at DESC
+            FOR UPDATE
+        """,(task_id,user_id))
+        task_orders = cur.fetchall()
+
+        if len(task_orders) > 1:
+            raise RuntimeError(
+                "An samu orders fiye da daya da ke da task_id guda; "
+                "an dakatar domin kauce wa hada order ba daidai ba."
+            )
+
+        if task_orders:
+            existing = task_orders[0]
+            order_id = str(existing[0])
+            old_amount = int(existing[1] or 0)
+            already_paid = int(existing[2] or 0)
+            old_group_key = str(existing[3] or "")
+
+            if old_group_key != group_key:
+                raise ValueError(
+                    "Wannan task_id yana da order na wani fim daban; "
+                    "ba za a hada shi da sabon fim din ba."
+                )
+
+            if already_paid:
+                raise ValueError(
+                    "An riga an biya order din wannan task; "
+                    "ba za a sake kirkirar wani order ba."
+                )
+
             cur.execute("""
-                UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW()
-                WHERE task_id=%s
-            """,(json.dumps({"movie_order_created":True,"bot_order_id":order_id,
-                               "selected_group_key":group_key,"selected_movie_title":movie_title,
-                               "selected_movie_year":int(movie_year)}),str(task_id)))
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s AND user_id=%s
+            """,(json.dumps({
+                "movie_order_created":True,
+                "bot_order_id":order_id,
+                "selected_group_key":group_key,
+                "selected_movie_title":movie_title,
+                "selected_movie_year":int(movie_year)
+            }),task_id,user_id))
+
+            if cur.rowcount != 1:
+                raise RuntimeError("An kasa tabbatar da task din da order yake ciki.")
+
             conn.commit()
             return order_id,old_amount,selected_items
+
+        # No order exists for this exact task: create a fresh one.
+        # Orders belonging to other tasks are intentionally ignored.
         order_id = str(uuid.uuid4())
+
         cur.execute("""
             INSERT INTO bot_order (id,user_id,movie_id,item_id,amount,paid,pay_ref,type,
                 task_id,group_key,selected_movie_title,selected_movie_year)
             VALUES (%s,%s,NULL,%s,%s,0,NULL,'AI order',%s,%s,%s,%s)
-        """,(order_id,int(user_id),int(first_item["id"]),total,str(task_id),group_key,movie_title,int(movie_year)))
+        """,(order_id,user_id,int(first_item["id"]),total,task_id,group_key,
+             movie_title,int(movie_year)))
+
         for item in selected_items:
             cur.execute("""
                 INSERT INTO bot_order_items(order_id,item_id,file_id,price)
                 VALUES(%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING
             """,(order_id,int(item["id"]),item["file_id"],int(item.get("price") or total)))
+
         cur.execute("""
-            UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW()
-            WHERE task_id=%s
-        """,(json.dumps({"movie_order_created":True,"bot_order_id":order_id,
-                           "selected_group_key":group_key,"selected_movie_title":movie_title,
-                           "selected_movie_year":int(movie_year)}),str(task_id)))
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s AND user_id=%s
+        """,(json.dumps({
+            "movie_order_created":True,
+            "bot_order_id":order_id,
+            "selected_group_key":group_key,
+            "selected_movie_title":movie_title,
+            "selected_movie_year":int(movie_year)
+        }),task_id,user_id))
+
+        if cur.rowcount != 1:
+            raise RuntimeError("An kasa tabbatar da task din da aka kirkiri order dinsa.")
+
         conn.commit()
         return order_id,total,selected_items
+
     except Exception:
         conn.rollback()
         logging.exception("AI BOT ORDER CREATION FAILED")
         raise
     finally:
-        if cur: cur.close()
+        if cur:
+            cur.close()
         conn.close()
+
 
 
 # ============================================================
@@ -4890,22 +4982,16 @@ def group_clip_delete_user_submission(payload):
             logging.exception("FAILED TO DELETE CUSTOMER VIDEO ACKNOWLEDGEMENT")
 
 
-def group_clip_send_not_found_to_user(payload):
-    """Send the not-found response as a caption on the exact submitted video.
-
-    Copy the relay video from Still Clip Group first, then remove the user's
-    original DM video and the old acknowledgement. This keeps the response
-    tied to the correct clip even when the user submitted several videos.
-    """
+def group_clip_send_ai_not_identified_to_user(payload):
+    """Tell the user that AI could not identify the movie in our catalogue."""
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
-        "<b>Kayi hakuri Admin ya duba kuma ya sanar Dani cewa gayama ayanzu babu wannan fim din a garemu (Bamu dashi)</b>\n\n"
-        "<b>Mun gode da Amfani da AlgaitaBot🙏</b>"
+        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
+        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; idan akwai fim din zan sanar da kai.</b>\n\n"
+        "<b>Mun gode sosai 🙏</b>"
     )
 
-    # The saved Telegram IDs point to this user's exact copied video in the
-    # Still Clip Group, not to another video or a plain text acknowledgement.
     sent = bot.copy_message(
         chat_id=user_id,
         from_chat_id=int(payload["telegram_chat_id"]),
@@ -4913,8 +4999,28 @@ def group_clip_send_not_found_to_user(payload):
         caption=caption,
         parse_mode="HTML"
     )
+    group_clip_delete_user_submission(payload)
+    return sent
 
-    # Keep the requested cleanup, but only after the video+caption is sent.
+
+def group_clip_send_not_found_to_user(payload):
+    """Tell the user the checker admin confirmed that the movie is unavailable."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload["user_id"])
+    caption = (
+        "<b>Kayi hakuri, Admin ya duba kuma ya tabbatar mana cewa babu wannan fim din a garemu (Bamu dashi).</b>\n\n"
+        "<b>Mun gode da amfani da AlgaitaBot🙏</b>"
+    )
+
+    # Copy the exact submitted video first, then remove the original DM video
+    # and acknowledgement. This preserves the association with this request.
+    sent = bot.copy_message(
+        chat_id=user_id,
+        from_chat_id=int(payload["telegram_chat_id"]),
+        message_id=int(payload["telegram_message_id"]),
+        caption=caption,
+        parse_mode="HTML"
+    )
     group_clip_delete_user_submission(payload)
     return sent
 
@@ -5062,7 +5168,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
             group_clip_debug("An kasa tura not-found video zuwa Movie Checker",task_id,
                              error=traceback.format_exc())
         try:
-            group_clip_send_not_found_to_user(payload)
+            group_clip_send_ai_not_identified_to_user(payload)
             group_clip_debug("An aika sakon rashin samun fim zuwa user a caption na bidiyo",
                              task_id,{"user_id":user_id})
         except Exception:
@@ -5095,7 +5201,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
             group_clip_debug("An kasa tura bidiyon no-file zuwa Movie Checker",task_id,
                              error=traceback.format_exc())
         try:
-            group_clip_send_not_found_to_user(payload)
+            group_clip_send_ai_not_identified_to_user(payload)
             group_clip_debug("An aika sakon rashin samun file zuwa user a caption na bidiyo",
                              task_id,{"user_id":user_id})
         except Exception:
@@ -7492,9 +7598,9 @@ def bot1_clip_video_receiver(message):
     if video_info["file_size"] > CLIP_MAX_SIZE:
         bot.reply_to(
             message,
-            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\\n\\n"
-            "Rage bidiyon ka turo minti kadan daga ciki😊\\n\\n"
-            "Sorry, the video you sent is larger than my 50MB limit.😔\\n\\n"
+            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\n\n"
+            "Rage bidiyon ka turo minti kadan daga ciki😊\n\n"
+            "Sorry, the video you sent is larger than my 50MB limit.😔\n\n"
             "Please trim it to a shorter clip and send it again.😊"
         )
         return
@@ -7592,6 +7698,12 @@ def bot1_clip_video_receiver(message):
                 logging.exception("ORPHANED GROUP VIDEO CLEANUP FAILED")
         logging.error("PRIVATE VIDEO FLOW ERROR: %s", str(error))
         return
+
+# ============================================================
+# END OF FILE 1
+# Paste FILE 2 immediately below this file in the same Python module.
+# FILE 2 is a continuation of this file and uses its existing globals/helpers.
+# ============================================================
 
 
 
@@ -7748,107 +7860,154 @@ def group_clip_ai_review_create_order(
     uploaded_files=None
 ):
     """
-    Create one order for this exact review task.
-    Existing Movie DB items are read-only. Operator uploads are stored in
-    tasks.payload and are later retrieved by exact order_id -> task_id.
+    Adapter only: reuse the original group_clip_create_ai_order() order engine.
+    Operator-uploaded files are registered in the existing Movie DB items table
+    under a task-specific group_key, then passed to the original order creator.
+    This function does not create bot_order records itself.
     """
-    selected_items = list(selected_items or [])
-    uploaded_files = list(uploaded_files or [])
+    task_id = str(task_id)
     user_id = int(payload["user_id"])
     amount = int(amount)
     if amount <= 0:
         raise ValueError("Farashin fim bai dace ba.")
 
     if source == "items_title":
+        selected_items = sorted(
+            list(selected_items or []),
+            key=lambda item: int(item["id"])
+        )
         if not selected_items:
             raise ValueError("Ba a samu files a items ba.")
         group_key = str(selected_items[0].get("group_key") or "")
-        item_id = int(selected_items[0]["id"])
         if not group_key:
             raise ValueError("group_key na fim bai samu ba.")
+
     elif source == "operator_files":
+        uploaded_files = list(uploaded_files or [])
         if not uploaded_files:
             raise ValueError("Ba a samu video/file daga operator ba.")
+
         group_key = f"manual_review:{task_id}"
-        item_id = None
+        movie_conn = get_conn()
+        movie_cur = None
+        try:
+            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute(
+                """
+                SELECT id,title,price,file_id,file_name,group_key
+                FROM items
+                WHERE group_key=%s
+                ORDER BY id ASC
+                """,
+                (group_key,)
+            )
+            selected_items = movie_cur.fetchall()
+
+            if not selected_items:
+                for uploaded in uploaded_files:
+                    file_id = str(uploaded.get("file_id") or "").strip()
+                    if not file_id:
+                        continue
+                    file_name = str(uploaded.get("file_name") or "movie_file").strip()
+                    movie_cur.execute(
+                        """
+                        INSERT INTO items (title,price,file_id,file_name,group_key)
+                        VALUES (%s,%s,%s,%s,%s)
+                        RETURNING id,title,price,file_id,file_name,group_key
+                        """,
+                        (
+                            str(movie_title).strip(),
+                            amount,
+                            file_id,
+                            file_name,
+                            group_key
+                        )
+                    )
+                    row = movie_cur.fetchone()
+                    if row:
+                        selected_items.append(row)
+                movie_conn.commit()
+        except Exception:
+            movie_conn.rollback()
+            logging.exception(
+                "AI MANUAL REVIEW MOVIE ITEMS REGISTRATION FAILED task=%s",
+                task_id
+            )
+            raise
+        finally:
+            if movie_cur:
+                movie_cur.close()
+            movie_conn.close()
+
+        selected_items = sorted(
+            list(selected_items or []),
+            key=lambda item: int(item["id"])
+        )
+        if not selected_items:
+            raise ValueError("Ba a samu file mai inganci daga operator ba.")
     else:
         raise ValueError("Manual review source bai dace ba.")
 
+    selected_movie = {
+        "group_key": group_key,
+        "items": selected_items
+    }
+
+    # Use the same original order function used by the automatic AI flow.
+    order_id, saved_amount, created_items = group_clip_create_ai_order(
+        task_id=task_id,
+        user_id=user_id,
+        selected_movie=selected_movie,
+        movie_title=str(movie_title).strip(),
+        movie_year=0
+    )
+
+    # Attach the Movie Checker message to that same original order.
     conn = get_all_chat_db_conn()
     cur = None
     try:
         cur = conn.cursor()
-        cur.execute("""
-            SELECT id,amount
-            FROM bot_order
-            WHERE task_id=%s AND type='AI order'
-            ORDER BY created_at DESC
-            LIMIT 1
-        """, (str(task_id),))
-        existing = cur.fetchone()
-
-        if existing:
-            order_id = str(existing[0])
-            saved_amount = int(existing[1] or amount)
-        else:
-            order_id = str(uuid.uuid4())
-            saved_amount = amount
-            cur.execute("""
-                INSERT INTO bot_order (
-                    id,user_id,movie_id,item_id,amount,paid,pay_ref,type,
-                    task_id,group_key,selected_movie_title,selected_movie_year,
-                    checker_chat_id,checker_message_id
-                )
-                VALUES (%s,%s,NULL,%s,%s,0,NULL,'AI order',%s,%s,%s,%s,%s,%s)
-            """, (
-                order_id, user_id, item_id, amount, str(task_id), group_key,
-                str(movie_title).strip(), 0, int(MOVIE_CHECKER),
-                int(payload["checker_message_id"])
-            ))
-
-        if source == "items_title":
-            for item in selected_items:
-                cur.execute("""
-                    INSERT INTO bot_order_items(order_id,item_id,file_id,price)
-                    VALUES(%s,%s,%s,%s)
-                    ON CONFLICT(order_id,item_id) DO NOTHING
-                """, (
-                    order_id, int(item["id"]), item["file_id"],
-                    int(item.get("price") or saved_amount)
-                ))
-
-        task_values = {
-            "movie_order_created": True,
-            "bot1_delivered": True,
-            "bot_order_id": order_id,
-            "manual_review_done": True,
-            "manual_review_source": source,
-            "manual_review_title": str(movie_title).strip(),
-            "manual_review_price": int(saved_amount),
-            "selected_movie_title": str(movie_title).strip(),
-            "selected_group_key": group_key,
-            "checker_chat_id": int(MOVIE_CHECKER),
-            "checker_message_id": int(payload["checker_message_id"])
-        }
-        if source == "operator_files":
-            task_values["manual_review_files"] = uploaded_files
-
-        cur.execute("""
-            UPDATE tasks
-            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
-                updated_at=NOW()
-            WHERE task_id=%s
-        """, (json.dumps(task_values), str(task_id)))
+        cur.execute(
+            """
+            UPDATE bot_order
+            SET checker_chat_id=%s,
+                checker_message_id=%s,
+                selected_movie_title=%s,
+                selected_movie_year=0
+            WHERE id=%s
+            """,
+            (
+                int(MOVIE_CHECKER),
+                int(payload["checker_message_id"]),
+                str(movie_title).strip(),
+                str(order_id)
+            )
+        )
         conn.commit()
-        return order_id, saved_amount, group_key
     except Exception:
         conn.rollback()
-        logging.exception("AI MANUAL REVIEW ORDER CREATION FAILED task=%s", task_id)
+        logging.exception(
+            "AI MANUAL REVIEW ORDER METADATA UPDATE FAILED task=%s",
+            task_id
+        )
         raise
     finally:
         if cur:
             cur.close()
         conn.close()
+
+    group_clip_ai_review_update_task(task_id, {
+        "manual_review_done": True,
+        "manual_review_source": source,
+        "manual_review_title": str(movie_title).strip(),
+        "manual_review_price": int(saved_amount),
+        "selected_movie_title": str(movie_title).strip(),
+        "selected_group_key": group_key,
+        "checker_chat_id": int(MOVIE_CHECKER),
+        "checker_message_id": int(payload["checker_message_id"])
+    })
+
+    return str(order_id), int(saved_amount), group_key
 
 
 def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
@@ -8293,6 +8452,15 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
+
+
+
+
+
+
+
+
+
 
 
 
