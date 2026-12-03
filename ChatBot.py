@@ -4070,8 +4070,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
 # Uses the existing bot and existing database connection functions.
@@ -4892,67 +4890,33 @@ def group_clip_delete_user_submission(payload):
             logging.exception("FAILED TO DELETE CUSTOMER VIDEO ACKNOWLEDGEMENT")
 
 
-def group_clip_delete_original_user_video(payload):
-    """Delete only the submitted video in the source group; keep its DM copy."""
-    payload = group_clip_json_dict(payload)
-    video_chat_id = int(payload.get("user_video_chat_id") or 0)
-    video_message_id = payload.get("user_video_message_id")
-    if video_chat_id and video_message_id:
-        try:
-            bot.delete_message(video_chat_id, int(video_message_id))
-        except Exception:
-            logging.exception("FAILED TO DELETE ORIGINAL GROUP VIDEO")
-
-
-def group_clip_edit_user_ack(payload, caption, reply_markup=None):
-    """Edit the already-sent DM copy of the user's video; never send a duplicate."""
-    payload = group_clip_json_dict(payload)
-    chat_id = int(payload.get("ack_chat_id") or payload.get("user_id") or 0)
-    message_id = payload.get("ack_message_id")
-    if not chat_id or not message_id:
-        raise RuntimeError("Ba a samu DM acknowledgement message ID ba.")
-    bot.edit_message_caption(chat_id=chat_id, message_id=int(message_id),
-                             caption=caption, parse_mode="HTML", reply_markup=reply_markup)
-    return type("EditedTelegramMessage", (), {"message_id": int(message_id),
-                 "chat": type("Chat", (), {"id": chat_id})()})()
-
-
 def group_clip_send_not_found_to_user(payload):
-    """After admin presses Babu, send a NEW copy of the original clip.
+    """Send the not-found response as a caption on the exact submitted video.
 
-    The earlier checking/acknowledgement message is deleted only after the
-    new video with the final not-available caption has been sent successfully.
-    No edit_message_caption call is used in this decision flow.
+    Copy the relay video from Still Clip Group first, then remove the user's
+    original DM video and the old acknowledgement. This keeps the response
+    tied to the correct clip even when the user submitted several videos.
     """
     payload = group_clip_json_dict(payload)
+    user_id = int(payload["user_id"])
     caption = (
         "<b>Kayi hakuri Admin ya duba kuma ya sanar Dani cewa gayama ayanzu babu wannan fim din a garemu (Bamu dashi)</b>\n\n"
         "<b>Mun gode da Amfani da AlgaitaBot🙏</b>"
     )
+
+    # The saved Telegram IDs point to this user's exact copied video in the
+    # Still Clip Group, not to another video or a plain text acknowledgement.
     sent = bot.copy_message(
-        chat_id=int(payload["user_id"]),
+        chat_id=user_id,
         from_chat_id=int(payload["telegram_chat_id"]),
         message_id=int(payload["telegram_message_id"]),
         caption=caption,
-        parse_mode="HTML",
-        reply_markup=None
+        parse_mode="HTML"
     )
-    # Remove the old "Yi hakuri / ana dubawa" DM and the original submission
-    # only after Telegram confirms that the replacement video was sent.
+
+    # Keep the requested cleanup, but only after the video+caption is sent.
     group_clip_delete_user_submission(payload)
     return sent
-
-
-def group_clip_edit_ack_with_payment(payload, order_id, amount, movie_title, selected_items=None, payment_url=None):
-    """Legacy helper retained for compatibility; manual review no longer calls it."""
-    keyboard = types.InlineKeyboardMarkup()
-    keyboard.add(types.InlineKeyboardButton("💳 Pay ₦%s" % f"{int(amount):,}",
-                                             url=str(payment_url), style="primary"))
-    keyboard.add(types.InlineKeyboardButton("👛 Pay with Wallet",
-                                             callback_data=f"walletpay:{order_id}", style="success"))
-    company_label = group_clip_company_label(movie_title, selected_items or [])
-    caption = group_clip_payment_caption(amount, company_label)
-    return group_clip_edit_user_ack(payload, caption, reply_markup=keyboard)
 
 
 def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_id):
@@ -5097,8 +5061,13 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         except Exception:
             group_clip_debug("An kasa tura not-found video zuwa Movie Checker",task_id,
                              error=traceback.format_exc())
-        # Keep the customer's original checking acknowledgement unchanged.
-        # Only the Babu callback may edit it to the final not-available message.
+        try:
+            group_clip_send_not_found_to_user(payload)
+            group_clip_debug("An aika sakon rashin samun fim zuwa user a caption na bidiyo",
+                             task_id,{"user_id":user_id})
+        except Exception:
+            group_clip_debug("An kasa aika not-found zuwa user",task_id,error=traceback.format_exc())
+            raise
         group_clip_mark_task_not_found(task_id,getattr(checker_message,"message_id",None))
         return
 
@@ -5125,8 +5094,13 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         except Exception:
             group_clip_debug("An kasa tura bidiyon no-file zuwa Movie Checker",task_id,
                              error=traceback.format_exc())
-        # Keep the customer's original checking acknowledgement unchanged.
-        # Only the Babu callback may edit it to the final not-available message.
+        try:
+            group_clip_send_not_found_to_user(payload)
+            group_clip_debug("An aika sakon rashin samun file zuwa user a caption na bidiyo",
+                             task_id,{"user_id":user_id})
+        except Exception:
+            group_clip_debug("An kasa aika sakon no-file zuwa user",task_id,error=traceback.format_exc())
+            raise
         group_clip_mark_task_not_found(task_id,getattr(checker_message,"message_id",None))
         return
 
@@ -7903,8 +7877,8 @@ def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
         for item in (uploaded_files or [])
     ]
 
-    # Send a NEW copy of the user's original clip with payment caption/buttons.
-    # Never edit the old checking acknowledgement; delete it after this succeeds.
+    # Send the replacement clip with Pay buttons before deleting the user's
+    # original video and the old "we are checking" acknowledgement.
     payment_message = group_clip_send_payment_to_user(
         user_id=user_id,
         order_id=order_id,
@@ -7915,7 +7889,6 @@ def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
         payload=payload,
         selected_items=payment_items
     )
-    group_clip_delete_user_submission(payload)
 
     group_clip_ai_review_update_task(task_id, {
         "bot1_delivered": True,
@@ -7926,6 +7899,7 @@ def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
         "manual_review_payment_sent": True
     })
 
+    group_clip_delete_user_submission(payload)
 
     try:
         bot.edit_message_caption(
@@ -8319,11 +8293,6 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 # END BOT1BLOCKS.PY
 # ============================================================
-
-# ============================================================
-# END BOT1BLOCKS.PY
-# ============================================================
-
 
 
 
