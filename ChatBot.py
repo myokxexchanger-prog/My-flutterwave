@@ -4073,6 +4073,8 @@ def movies_name_channel_handler(m):
 
 
 
+
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4381,16 +4383,19 @@ def clip_send_group_button(message):
 # PRIVATE USERS ONLY
 # ============================================================
 
+# ============================================================
+# VIDEO CONFIRMATION GATE — VALIDATE FIRST, CREATE TASK ONLY ON EH
+# ============================================================
+
+_CLIP_VIDEO_CONFIRMATIONS = {}
+_CLIP_VIDEO_CONFIRM_LOCK = threading.RLock()
+
+
 @bot.message_handler(
     content_types=["video", "document"],
     func=lambda message: clip_is_private_user(message)
 )
 def bot1_clip_video_receiver(message):
-    """
-    Private-only flow:
-    user DM -> Bot 1 copies video to CLIP_CHANNEL_VIDEO -> save copied
-    group message IDs in All Chat DB -> Bot 2 processes that group message.
-    """
     video_info = group_clip_get_video(message)
     if not video_info:
         return
@@ -4411,53 +4416,80 @@ def bot1_clip_video_receiver(message):
 
     if group_clip_is_adult_caption(message.caption or ""):
         try:
-            # Report directly from the user's private message.
             clip_send_adult_report(message, video_info)
         except Exception:
             logging.exception("PRIVATE ADULT VIDEO REPORT FAILED")
         clip_reply_adult_content(message)
         return
 
-    copied = None
-    ack_message = None
+    keyboard = InlineKeyboardMarkup()
+    keyboard.row(
+        InlineKeyboardButton("EH🎬", callback_data=f"clipvideo_yes:{message.message_id}"),
+        InlineKeyboardButton("A'A❌", callback_data=f"clipvideo_no:{message.message_id}")
+    )
+    prompt = bot.reply_to(
+        message,
+        "Naga bidiyon da ka turo. Shin kana bukatar Full Complete dinsa ne?",
+        reply_markup=keyboard
+    )
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        _CLIP_VIDEO_CONFIRMATIONS[int(message.from_user.id)] = {
+            "message": message,
+            "video_info": video_info,
+            "prompt_chat_id": int(prompt.chat.id),
+            "prompt_message_id": int(prompt.message_id),
+            "original_message_id": int(message.message_id)
+        }
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("clipvideo_yes:"))
+)
+def bot1_clip_video_yes_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(user_id)
+        if not entry or int(entry["original_message_id"]) != original_id:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        _CLIP_VIDEO_CONFIRMATIONS.pop(user_id, None)
+
+    message = entry["message"]
+    video_info = entry["video_info"]
     try:
-        # Copy (not forward) so the customer identity is not exposed in Group 1.
+        # Preserve the existing relay -> acknowledgement -> task flow.
         copied = bot.copy_message(
             chat_id=CLIP_CHANNEL_VIDEO,
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
-        group_message_id = int(copied.message_id)
-
-        ack_message = bot.send_message(
-            message.chat.id,
+        # Edit the existing question (already replying to the original video)
+        # into the established acknowledgement and remove the EH/A'A buttons.
+        ack_message = bot.edit_message_text(
             "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
             "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
             parse_mode="HTML",
-            reply_to_message_id=message.message_id
+            reply_markup=None
         )
-
         task_id = group_clip_create_task(
             message,
             video_info,
             ack_message,
             source_chat_id=CLIP_CHANNEL_VIDEO,
-            source_message_id=group_message_id
+            source_message_id=int(copied.message_id)
         )
         if not task_id:
             try:
-                bot.delete_message(CLIP_CHANNEL_VIDEO, group_message_id)
+                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
             except Exception:
                 logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
             bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
             return
-
-        logging.info(
-            "PRIVATE VIDEO COPIED TO GROUP 1 AND TASK CREATED: user=%s task=%s group_message=%s",
-            message.from_user.id, task_id, group_message_id
-        )
-
-        # Preserve the existing pending-order limit behavior.
         try:
             if group_clip_pending_count(message.from_user.id) >= 10:
                 group_clip_send_pending_block(message, task_id)
@@ -4469,39 +4501,74 @@ def bot1_clip_video_receiver(message):
                     bot.delete_message(message.chat.id, ack_message.message_id)
                 except Exception:
                     logging.exception("PENDING LIMIT ACK DELETE FAILED")
-                return
         except Exception:
             logging.exception("PENDING ORDER LIMIT CHECK FAILED")
-
-    except Exception as error:
-        logging.exception("PRIVATE VIDEO -> GROUP 1 -> TASK FLOW FAILED")
-        # Remove the submitted video and its temporary acknowledgement before
-        # displaying the final failure notice.
+        bot.answer_callback_query(call.id, "An karɓi bidiyon. Mun fara bincike.")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("VIDEO CONFIRM BUTTON REMOVAL FAILED")
+    except Exception:
+        logging.exception("CONFIRMED PRIVATE VIDEO TASK FLOW FAILED")
         try:
             bot.delete_message(message.chat.id, message.message_id)
         except Exception:
-            logging.exception("PRIVATE VIDEO FAILURE ORIGINAL DELETE FAILED")
-        if ack_message:
-            try:
+            logging.exception("CONFIRMED VIDEO FAILURE ORIGINAL DELETE FAILED")
+        try:
+            if "ack_message" in locals() and ack_message:
                 bot.delete_message(message.chat.id, ack_message.message_id)
-            except Exception:
-                logging.exception("PRIVATE VIDEO FAILURE ACK DELETE FAILED")
+        except Exception:
+            logging.exception("CONFIRMED VIDEO FAILURE ACK DELETE FAILED")
         try:
             bot.send_message(
                 message.chat.id,
                 "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
             )
         except Exception:
-            logging.exception("PRIVATE VIDEO FAILURE NOTICE FAILED")
-
-        # Remove the relay copy if task creation failed, to avoid orphaned clips.
-        if copied is not None:
-            try:
+            logging.exception("CONFIRMED VIDEO FAILURE NOTICE FAILED")
+        try:
+            if "copied" in locals() and copied:
                 bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
-            except Exception:
-                logging.exception("ORPHANED GROUP VIDEO CLEANUP FAILED")
-        logging.error("PRIVATE VIDEO FLOW ERROR: %s", str(error))
+        except Exception:
+            logging.exception("CONFIRMED VIDEO ORPHAN COPY CLEANUP FAILED")
+        bot.answer_callback_query(call.id, "An samu matsala. Ka sake gwadawa.", show_alert=True)
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("clipvideo_no:"))
+)
+def bot1_clip_video_no_callback(call):
+    if not call.message or not call.from_user:
         return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(user_id)
+        if not entry or int(entry["original_message_id"]) != original_id:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        _CLIP_VIDEO_CONFIRMATIONS.pop(user_id, None)
+    response = (
+        "Kayi Hakuri Umarnin da nake kai yanzu shine Dubawa customer gajeran video idan sun turo\n\n"
+        "Idan ba wannan ne nufin ka ba to ya fita a Hurumin aikina\n"
+        "Nagode Sai na sake jin ka🙏🥰"
+    )
+    try:
+        bot.edit_message_text(
+            response,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=None
+        )
+        bot.answer_callback_query(call.id, "An karɓi zaɓinka.")
+    except Exception:
+        logging.exception("VIDEO DECLINE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika amsar. Ka sake gwadawa.", show_alert=True)
+
 
 # ============================================================
 # END OF FILE 1
@@ -8579,289 +8646,693 @@ def group_clip_ai_review_receive_text(message):
 
 
 # ============================================================
-# END BOT1BLOCKS.PY
+# END BOT1BLOCKS.PY System 1 VIDEO 
 # ============================================================
 
 
 
 
 
-
-
-
-
-
-
 # ============================================================
-# BOT 1 — PHOTO RECEIVER SYSTEM
-# PRIVATE DM ONLY
+# ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
+# Paste this complete file BELOW AllFilmsyste_modified.py content
+# It reuses the existing bot, database, order, payment and items helpers.
 # ============================================================
 
-import re
+import json
+import time
 import logging
+import threading
+from datetime import datetime, timezone
+from telebot import types
+from psycopg2.extras import RealDictCursor
 
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+PHOTO_CHECK_TIMEOUT_SECONDS = 30 * 60
+PHOTO_CHECK_POLL_SECONDS = 60
 
-# ================= PHOTO FILTER =================
-
-PHOTO_ADULT_KEYWORDS = (
-    "porn", "porno", "pornography", "xxx",
-    "sex film", "sex video", "adult video",
-    "nude", "nudes", "naked", "blowjob",
-    "hentai", "onlyfans", "erotic",
-    "batsa", "tsiraici", "karuwanci",
-    "iskanci", "bidiyon batsa", "hotunan batsa",
-)
-
-
-def photo_is_private_user(message):
-    """Private DM kawai; a sauran wurare shiru."""
-
-    if not message:
-        return False
-
-    if not message.chat or message.chat.type != "private":
-        return False
-
-    if not message.from_user:
-        return False
-
-    if message.from_user.is_bot:
-        return False
-
-    user_id = message.from_user.id
-
-    if user_id in DONT_TALK:
-        return False
-
-    # Kada ya shiga harkokin Admin
-    try:
-        if user_id == int(ADMIN_ID):
-            return False
-    except (TypeError, ValueError, NameError):
-        pass
-
-    return True
+_PHOTO_CONFIRMATIONS = {}
+_PHOTO_ADMIN_SESSIONS = {}
+_PHOTO_TASK_LOCKS = {}
+_PHOTO_LOCK = threading.RLock()
+_PHOTO_TIMEOUT_THREAD_STARTED = False
 
 
-# ================= USER INFORMATION =================
+def photo_system_user_name(user):
+    return group_clip_user_name(user)
 
-def photo_user_name(message):
-    user = message.from_user
 
+def photo_system_caption(payload, status="AWAITING ADMIN CHECK"):
     full_name = " ".join(
-        part for part in [
-            user.first_name,
-            user.last_name
-        ] if part
+        x for x in (
+            str(payload.get("first_name") or "").strip(),
+            str(payload.get("last_name") or "").strip()
+        ) if x
+    ) or "Unknown"
+    username = "@" + str(payload.get("username")) if payload.get("username") else "Babu username"
+    return (
+        "<b>🖼️ PHOTO MOVIE IDENTIFICATION</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>User:</b> {group_clip_safe(full_name)}\n"
+        f"<b>Username:</b> {group_clip_safe(username)}\n"
+        f"<b>User ID:</b> <code>{int(payload.get('user_id') or 0)}</code>\n"
+        f"<b>Task ID:</b> <code>{group_clip_safe(payload.get('task_id') or '')}</code>\n"
+        f"<b>Status:</b> ⏳ {group_clip_safe(status)}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>Admin: zaɓi matakin da ya dace.</i>"
     )
 
-    return full_name or "Unknown"
 
-
-def photo_user_tag(message):
-    username = message.from_user.username
-
-    if username:
-        return f"@{username}"
-
-    return "Babu username"
-
-
-# ================= PHOTO INFORMATION =================
-
-def photo_get_info(message):
-    if not message.photo:
-        return None
-
-    photo = message.photo[-1]
-
-    return {
-        "file_id": photo.file_id,
-        "file_unique_id": photo.file_unique_id,
-        "width": photo.width,
-        "height": photo.height,
-        "file_size": photo.file_size or 0,
-    }
-
-
-# ================= CAPTION PROTECTION =================
-
-def photo_is_adult_caption(caption):
-    if not caption:
-        return False
-
-    caption = caption.lower()
-
-    for keyword in PHOTO_ADULT_KEYWORDS:
-        pattern = (
-            r"(?<![a-z0-9])"
-            + re.escape(keyword)
-            + r"(?![a-z0-9])"
-        )
-
-        if re.search(pattern, caption):
-            return True
-
-    return False
-
-
-# ================= ADULT REPORT =================
-
-def photo_send_adult_report(message):
-
-    user_name = photo_user_name(message)
-    user_tag = photo_user_tag(message)
-    user_id = message.from_user.id
-
-    caption = message.caption or "Babu caption"
-
-    report_text = (
-        "🚨 PHOTO CONTENT REPORT\n\n"
-        f"👤 Name: {user_name}\n"
-        f"🆔 User ID: {user_id}\n"
-        f"🔗 Username: {user_tag}\n"
-        f"💬 Original Caption: {caption[:2500]}\n\n"
-        f"📍 Chat ID: {message.chat.id}\n"
-        f"📩 Message ID: {message.message_id}\n"
-        f"🖼 Photo File ID:\n{message.photo[-1].file_id}\n"
-        f"🆔 Unique File ID:\n{message.photo[-1].file_unique_id}\n"
+def photo_system_admin_keyboard(task_id):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Film 🎬", callback_data=f"photo_film:{task_id}"),
+        types.InlineKeyboardButton("Babu❌", callback_data=f"photo_none:{task_id}")
     )
+    kb.add(
+        types.InlineKeyboardButton("Bai fito ba", callback_data=f"photo_unreleased:{task_id}"),
+        types.InlineKeyboardButton("Leave🙂", callback_data=f"photo_leave:{task_id}")
+    )
+    return kb
 
+
+def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_message):
+    user = message.from_user
+    conn = get_all_chat_db_conn()
+    cur = None
     try:
-        # Aika hoton da aka yi report dinsa
-        bot.copy_message(
-            chat_id=AD_REPORT,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
-        )
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO customers (
+                user_id, username, first_name, last_name,
+                first_seen_at, last_interaction_at, total_messages, updated_at
+            )
+            VALUES (%s,%s,%s,%s,NOW(),NOW(),1,NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                username=EXCLUDED.username,
+                first_name=EXCLUDED.first_name,
+                last_name=EXCLUDED.last_name,
+                last_interaction_at=NOW(),
+                total_messages=customers.total_messages+1,
+                updated_at=NOW()
+        """, (user.id, user.username, user.first_name, user.last_name))
 
-        # Sannan aika bayanan report
-        bot.send_message(
-            AD_REPORT,
-            report_text
-        )
+        payload = {
+            "source": "telegram_private_photo",
+            "source_type": "photo",
+            "telegram_chat_id": int(message.chat.id),
+            "telegram_message_id": int(message.message_id),
+            "photo_file_id": str(photo_file_id),
+            "file_id_bot1": str(photo_file_id),
+            "file_unique_id": str(photo_unique_id or ""),
+            "file_type": "photo",
+            "file_size": 0,
+            "caption": message.caption or "",
+            "user_id": int(user.id),
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "user_photo_chat_id": int(message.chat.id),
+            "user_photo_message_id": int(message.message_id),
+            "user_video_chat_id": int(message.chat.id),
+            "user_video_message_id": int(message.message_id),
+            "ack_chat_id": int(message.chat.id),
+            "ack_message_id": int(waiting_message.message_id),
+            "checker_chat_id": int(MOVIE_CHECKER),
+            "photo_check_started_at": datetime.now(timezone.utc).isoformat(),
+            "bot1_delivered": False,
+            "movie_order_created": False
+        }
 
-    except Exception as error:
-        logging.exception(
-            "PHOTO REPORT ERROR: %s",
-            error
-        )
+        cur.execute("""
+            INSERT INTO tasks (user_id, task_type, status, priority, payload)
+            VALUES (%s,'movie_identification','check',5,%s::jsonb)
+            RETURNING task_id
+        """, (user.id, json.dumps(payload)))
+        task_id = str(cur.fetchone()[0])
+        payload["task_id"] = task_id
 
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb
+            WHERE task_id=%s
+        """, (json.dumps({"task_id": task_id}), task_id))
+
+        cur.execute("""
+            INSERT INTO chat_messages (
+                user_id,task_id,telegram_chat_id,telegram_message_id,
+                direction,sender_type,message_type,content,file_id,file_unique_id,
+                file_name,mime_type,file_size,language_code
+            )
+            VALUES (%s,%s,%s,%s,'incoming','user','photo',%s,%s,%s,NULL,'image/jpeg',0,%s)
+        """, (
+            user.id, task_id, message.chat.id, message.message_id,
+            message.caption or "", str(photo_file_id), str(photo_unique_id or ""),
+            getattr(user, "language_code", None)
+        ))
+        conn.commit()
+        return task_id, payload
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO SYSTEM TASK CREATION FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def photo_system_update_task(task_id, values, status=None):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        if status is None:
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (json.dumps(values), str(task_id)))
+        else:
+            cur.execute("""
+                UPDATE tasks
+                SET status=%s,
+                    payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (status, json.dumps(values), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def photo_system_get_open_task(task_id, checker_message):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT task_id,user_id,status,payload
+            FROM tasks WHERE task_id=%s LIMIT 1
+        """, (str(task_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+    if not row or str(row.get("status")) != "check":
+        return None, None
+    payload = group_clip_json_dict(row.get("payload"))
+    if int(payload.get("checker_chat_id") or 0) != int(MOVIE_CHECKER):
+        return None, None
+    if int(payload.get("checker_message_id") or 0) != int(checker_message.message_id):
+        return None, None
+    if payload.get("photo_admin_done") or payload.get("movie_order_created"):
+        return None, None
+    return row, payload
+
+
+def photo_system_delete_original(payload):
+    # Call only after the replacement photo/message has been sent successfully.
+    user_id = int(payload.get("user_id") or 0)
+    original_id = payload.get("user_photo_message_id") or payload.get("telegram_message_id")
+    ack_id = payload.get("ack_message_id")
+    if original_id:
         try:
-            bot.send_message(
-                AD_REPORT,
-                report_text
+            bot.delete_message(user_id, int(original_id))
+        except Exception:
+            logging.exception("PHOTO SYSTEM ORIGINAL PHOTO DELETE FAILED")
+    if ack_id:
+        try:
+            bot.delete_message(int(payload.get("ack_chat_id") or user_id), int(ack_id))
+        except Exception:
+            logging.exception("PHOTO SYSTEM WAITING MESSAGE DELETE FAILED")
+
+
+def photo_system_send_user_photo(payload, caption, reply_markup=None):
+    user_id = int(payload["user_id"])
+    photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+    original_id = int(payload.get("user_photo_message_id") or payload["telegram_message_id"])
+    sent = bot.send_photo(
+        chat_id=user_id,
+        photo=photo_id,
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+        reply_to_message_id=original_id
+    )
+    # Never remove the source until Telegram confirms the replacement was sent.
+    photo_system_delete_original(payload)
+    return sent
+
+
+def photo_system_complete_checker(call, task_id, status_text):
+    try:
+        bot.edit_message_caption(
+            chat_id=MOVIE_CHECKER,
+            message_id=call.message.message_id,
+            caption=(
+                "<b>🖼️ PHOTO MOVIE IDENTIFICATION</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+                f"<b>Status:</b> {group_clip_safe(status_text)}"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("PHOTO SYSTEM CHECKER CAPTION UPDATE FAILED")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=MOVIE_CHECKER,
+                message_id=call.message.message_id,
+                reply_markup=None
             )
         except Exception:
-            logging.exception(
-                "PHOTO REPORT FALLBACK FAILED"
-            )
+            logging.exception("PHOTO SYSTEM CHECKER BUTTON REMOVAL FAILED")
 
-
-# ================= ADULT REPLY =================
-
-def photo_reply_adult(message):
-
-    bot.reply_to(
-        message,
-        "Anan muna siyar da fina-finan da aka fassara zuwa harshen Hausa kawai\n\n"
-        "Bamu da alaka da fina-finan batsa"
-    )
-
-
-# ================= GROUP INVITE =================
-
-def photo_create_group_invite(user_id):
-
-    try:
-
-        group_link = bot.create_chat_invite_link(
-            chat_id=CLIP_CHANNEL_VIDEO,
-            name=f"photo-user-{user_id}",
-            member_limit=1
-        )
-
-        return group_link.invite_link
-
-    except Exception:
-
-        logging.exception(
-            "PHOTO GROUP INVITE FAILED — USING GROUP_MEMBER"
-        )
-
-        return GROUP_MEMBER
-
-
-# ================= NORMAL PHOTO REPLY =================
-
-def photo_send_group_button(message):
-
-    try:
-        group_link = photo_create_group_invite(
-            message.from_user.id
-        )
-
-        keyboard = InlineKeyboardMarkup()
-
-        keyboard.add(
-            InlineKeyboardButton(
-                text="🎬 SHIGA GROUP KA AIKA VIDEO",
-                url=group_link
-            )
-        )
-
-        bot.reply_to(
-            message,
-            "Har zuwa yanzu ba'a bani izinin duba hoto ba\n\n"
-            "Idan wani fim kake nema zaka iya aika min gajeren video din zuwa wannan Group din\n"
-            "👇👇👇👇👇👇",
-            reply_markup=keyboard
-        )
-
-    except Exception as error:
-        logging.exception(
-            "PHOTO GROUP INVITE ERROR: %s",
-            error
-        )
-
-
-# ================= MAIN PHOTO HANDLER =================
 
 @bot.message_handler(
     content_types=["photo"],
-    func=lambda message: photo_is_private_user(message)
+    func=lambda message: bool(
+        message and message.chat and message.chat.type == "private"
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) != int(CLIP_ADMIN_ID)
+        and message.chat.id not in DONT_TALK
+    )
 )
-def bot1_photo_receiver(message):
+def photo_system_receive_photo(message):
+    user = message.from_user
+    name = photo_system_user_name(user)
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.row(
+        types.InlineKeyboardButton("EH🎬", callback_data=f"photo_yes:{message.message_id}"),
+        types.InlineKeyboardButton("Abu daban🔄", callback_data=f"photo_other:{message.message_id}")
+    )
+    prompt = bot.reply_to(
+        message,
+        f"Malam {name}, naga ka turo hoto kuma ni ba mutum bane sanar dani. "
+        "Shin hoton na wani fim ne da kake son siya?",
+        reply_markup=keyboard
+    )
+    _PHOTO_CONFIRMATIONS[int(user.id)] = {
+        "message": message,
+        "prompt_chat_id": int(prompt.chat.id),
+        "prompt_message_id": int(prompt.message_id),
+        "original_message_id": int(message.message_id)
+    }
 
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_yes:")))
+def photo_system_yes_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    entry = _PHOTO_CONFIRMATIONS.get(user_id)
+    if not entry or int(entry["original_message_id"]) != original_id:
+        bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+        return
+    message = entry["message"]
     try:
-
-        # Tabbatar da cewa hoto ne
-        photo_info = photo_get_info(message)
-
-        if not photo_info:
-            return
-
-        # Binciken caption kawai
-        caption = message.caption or ""
-
-        if photo_is_adult_caption(caption):
-
-            photo_send_adult_report(message)
-
-            photo_reply_adult(message)
-
-            return
-
-        # Idan komai ya yi kyau
-        photo_send_group_button(message)
-
-    except Exception as error:
-
-        logging.exception(
-            "PHOTO RECEIVER ERROR: %s",
-            error
+        waiting = bot.send_message(
+            user_id,
+            "Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
+            "Ka jira minti kadan ina kan aikin🙏🥰",
+            reply_to_message_id=original_id
         )
+        photo = message.photo[-1]
+        task_id, payload = photo_system_create_task(
+            message, photo.file_id, photo.file_unique_id, waiting
+        )
+        payload["task_id"] = task_id
+        checker_caption = photo_system_caption(payload)
+        checker_message = bot.copy_message(
+            chat_id=MOVIE_CHECKER,
+            from_chat_id=user_id,
+            message_id=original_id,
+            caption=checker_caption,
+            parse_mode="HTML",
+            reply_markup=photo_system_admin_keyboard(task_id)
+        )
+        photo_system_update_task(task_id, {
+            "checker_chat_id": int(MOVIE_CHECKER),
+            "checker_message_id": int(checker_message.message_id)
+        })
+        _PHOTO_CONFIRMATIONS.pop(user_id, None)
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("PHOTO CONFIRM BUTTON REMOVAL FAILED")
+        bot.answer_callback_query(call.id, "An karɓi hoton. Ana dubawa.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
+        bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
+
+
+# "Abu daban" is intentionally reserved for a later feature. No callback is registered.
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_film:")))
+def photo_system_film_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare ko bai dace ba.", show_alert=True)
+        return
+    operator_id = int(call.from_user.id)
+    with _PHOTO_LOCK:
+        if task_id in _PHOTO_TASK_LOCKS or operator_id in _PHOTO_ADMIN_SESSIONS:
+            bot.answer_callback_query(call.id, "Kana da wani aikin Photo da kake yi.", show_alert=True)
+            return
+        _PHOTO_TASK_LOCKS[task_id] = operator_id
+        _PHOTO_ADMIN_SESSIONS[operator_id] = {
+            "task_id": task_id, "payload": payload,
+            "checker_message_id": int(call.message.message_id),
+            "stage": "awaiting_title", "files": []
+        }
+    bot.answer_callback_query(call.id, "An buɗe aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "🎬 PHOTO MOVIE CHECK\n\n"
+        "Ka turo sunan fim idan yana cikin items.\n"
+        "Idan ba ka same shi ba, ka turo video/file ɗin fim ɗin.\n"
+        f"Task: <code>{group_clip_safe(task_id)}</code>",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_none:")))
+def photo_system_none_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "<b>Kayi hakuri, Admin ya duba kuma ya tabbatar mana cewa babu wannan fim din a garemu (Bamu dashi).</b>\n\n"
+            "<b>Mun gode da amfani da AlgaitaBot🙏</b>"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "not_available"}, status="completed")
+        photo_system_complete_checker(call, task_id, "❌ NOT AVAILABLE")
+        bot.answer_callback_query(call.id, "An aika sakon ga customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM NOT-AVAILABLE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_unreleased:")))
+def photo_system_unreleased_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "Wannan fim da kake nema Gaskiya ahalin yanzu bai fito ba.\n"
+            "Mun gode da Kasancewa da AlgaitaBot🥰🙏"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "not_released"}, status="completed")
+        photo_system_complete_checker(call, task_id, "NOT RELEASED")
+        bot.answer_callback_query(call.id, "An sanar da customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM UNRELEASED RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_leave:")))
+def photo_system_leave_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    full_name = " ".join(x for x in (
+        str(payload.get("first_name") or "").strip(),
+        str(payload.get("last_name") or "").strip()
+    ) if x) or "Malam"
+    try:
+        photo_system_send_user_photo(
+            payload,
+            f"Malam {group_clip_safe(full_name)} A nemo a Telegram\n"
+            "Na duba hoton kuma gaskiya wannan ya fita daga hurumina\n"
+            "Kasani ni ba mutum bane akwai aiyuka da aka kayyade zanyi, Don haka tintubi ADMIN"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "outside_scope"}, status="completed")
+        photo_system_complete_checker(call, task_id, "OUTSIDE SCOPE")
+        bot.answer_callback_query(call.id, "An sanar da customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM LEAVE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+def photo_system_finish_order(operator_id, session, movie_title, amount, source, selected_items=None, uploaded_files=None):
+    task_id = str(session["task_id"])
+    payload = dict(session["payload"])
+    payload["checker_message_id"] = int(session["checker_message_id"])
+    order_id, amount, group_key = group_clip_ai_review_create_order(
+        task_id=task_id,
+        payload=payload,
+        movie_title=movie_title,
+        amount=amount,
+        source=source,
+        selected_items=selected_items,
+        uploaded_files=uploaded_files
+    )
+    payment_url = group_clip_create_payment_link(
+        int(payload["user_id"]), order_id, amount, str(movie_title)
+    )
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton(
+        "💳 Pay ₦%s" % f"{int(amount):,}", url=payment_url, style="primary"
+    ))
+    keyboard.add(types.InlineKeyboardButton(
+        "👛 Pay with Wallet", callback_data=f"walletpay:{order_id}", style="success"
+    ))
+    company_items = selected_items or [
+        {"title": movie_title, "file_id": x.get("file_id"), "file_name": x.get("file_name", "")}
+        for x in (uploaded_files or [])
+    ]
+    company = group_clip_company_label(movie_title, company_items)
+    caption = group_clip_payment_caption(amount, company)
+    sent = photo_system_send_user_photo(payload, caption, reply_markup=keyboard)
+
+    photo_system_update_task(task_id, {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": str(order_id),
+        "order_message_chat_id": int(payload["user_id"]),
+        "order_message_id": int(sent.message_id),
+        "manual_review_payment_sent": True,
+        "photo_admin_done": True
+    }, status="completed")
+    try:
+        bot.edit_message_caption(
+            chat_id=MOVIE_CHECKER,
+            message_id=int(session["checker_message_id"]),
+            caption=(
+                "<b>🖼️ PHOTO MOVIE ORDER — PENDING PAYMENT</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>User ID:</b> <code>{int(payload['user_id'])}</code>\n"
+                f"<b>Movie:</b> {group_clip_safe(movie_title)}\n"
+                f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+                f"<b>Amount:</b> ₦{int(amount):,}\n"
+                "<b>Status:</b> ⏳ PENDING PAYMENT"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("PHOTO SYSTEM ORDER CHECKER UPDATE FAILED")
+    with _PHOTO_LOCK:
+        _PHOTO_ADMIN_SESSIONS.pop(int(operator_id), None)
+        _PHOTO_TASK_LOCKS.pop(task_id, None)
+    bot.send_message(MOVIE_CHECKER, f"✅ An aika Pay Now ga customer.\n🎬 {movie_title}\n💰 ₦{int(amount):,}\n🆔 {order_id}")
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda m: bool(
+        m and m.chat and int(m.chat.id) == int(MOVIE_CHECKER)
+        and m.from_user and int(m.from_user.id) in _PHOTO_ADMIN_SESSIONS
+    )
+)
+def photo_system_admin_receive_file(message):
+    operator_id = int(message.from_user.id)
+    session = _PHOTO_ADMIN_SESSIONS.get(operator_id)
+    if not session:
+        return
+    if message.video:
+        file_id = message.video.file_id
+        file_name = getattr(message.video, "file_name", None) or "movie_video.mp4"
+    elif message.document:
+        file_id = message.document.file_id
+        file_name = message.document.file_name or "movie_file"
+        if not (message.document.mime_type or "").lower().startswith("video/"):
+            bot.reply_to(message, "A tura video file ne kawai.")
+            return
+    else:
+        return
+    session["files"].append({"file_id": file_id, "file_name": file_name, "file_type": "video"})
+    session["stage"] = "awaiting_title_price"
+    bot.send_message(
+        MOVIE_CHECKER,
+        "An karɓi file. Yanzu ka turo sunan fim da farashi a layi biyu:\n\n"
+        "<code>JARABA\n200</code>",
+        parse_mode="HTML"
+    )
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: bool(
+        m and m.chat and int(m.chat.id) == int(MOVIE_CHECKER)
+        and m.from_user and int(m.from_user.id) in _PHOTO_ADMIN_SESSIONS
+    )
+)
+def photo_system_admin_receive_text(message):
+    operator_id = int(message.from_user.id)
+    session = _PHOTO_ADMIN_SESSIONS.get(operator_id)
+    if not session:
+        return
+    value = (message.text or "").strip()
+    if value.casefold() in ("soke", "cancel", "/cancel"):
+        task_id = str(session["task_id"])
+        with _PHOTO_LOCK:
+            _PHOTO_ADMIN_SESSIONS.pop(operator_id, None)
+            _PHOTO_TASK_LOCKS.pop(task_id, None)
+        bot.reply_to(message, "An soke aikin Photo. Babu order da aka kirkira.")
+        return
+
+    if session.get("stage") == "awaiting_title":
+        selected, reason = group_clip_ai_review_find_items_by_title(value)
+        if selected and reason == "matched":
+            try:
+                photo_system_finish_order(
+                    operator_id, session, value, int(selected["price"]),
+                    "items_title", selected_items=selected["items"]
+                )
+            except Exception:
+                logging.exception("PHOTO SYSTEM ITEMS ORDER FAILED")
+                bot.reply_to(message, "An samu matsala wajen kirkirar order. Ba a goge hoton customer ba.")
+            return
+        session["movie_title"] = value
+        session["stage"] = "awaiting_file"
+        bot.reply_to(
+            message,
+            "Ban samu matching title mai inganci a items ba. Ka turo video/file ɗin fim ɗin."
+        )
+        return
+
+    if session.get("stage") == "awaiting_title_price":
+        parts = [x.strip() for x in value.splitlines() if x.strip()]
+        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+            bot.reply_to(message, "Ka turo sunan fim da farashi a layi biyu:\nJARABA\n200")
+            return
+        if not session.get("files"):
+            bot.reply_to(message, "Sai ka fara turo video/file kafin title da price.")
+            return
+        try:
+            photo_system_finish_order(
+                operator_id, session, parts[0], int(parts[1]),
+                "operator_files", uploaded_files=session["files"]
+            )
+        except Exception:
+            logging.exception("PHOTO SYSTEM UPLOADED FILE ORDER FAILED")
+            bot.reply_to(message, "An samu matsala wajen kirkirar order. Ba a goge hoton customer ba.")
+
+
+def photo_system_timeout_worker():
+    while True:
+        try:
+            conn = get_all_chat_db_conn()
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    UPDATE tasks
+                    SET status='pending', updated_at=NOW(),
+                        payload=COALESCE(payload,'{}'::jsonb) ||
+                            %s::jsonb
+                    WHERE status='check'
+                      AND task_type='movie_identification'
+                      AND COALESCE(payload->>'source','')='telegram_private_photo'
+                      AND COALESCE(payload->>'photo_admin_done','false') <> 'true'
+                      AND created_at <= NOW() - INTERVAL '30 minutes'
+                """, (json.dumps({
+                    "photo_admin_timeout": True,
+                    "photo_admin_timeout_at": datetime.now(timezone.utc).isoformat()
+                }),))
+                changed = cur.rowcount
+                conn.commit()
+                if changed:
+                    logging.info("PHOTO SYSTEM TIMEOUT: %s tasks moved check -> pending", changed)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if cur:
+                    cur.close()
+                conn.close()
+        except Exception:
+            logging.exception("PHOTO SYSTEM TIMEOUT WORKER FAILED")
+        time.sleep(PHOTO_CHECK_POLL_SECONDS)
+
+
+def photo_system_start_timeout_worker():
+    global _PHOTO_TIMEOUT_THREAD_STARTED
+    if _PHOTO_TIMEOUT_THREAD_STARTED:
+        return
+    thread = threading.Thread(
+        target=photo_system_timeout_worker,
+        name="photo-system-timeout",
+        daemon=True
+    )
+    thread.start()
+    _PHOTO_TIMEOUT_THREAD_STARTED = True
+
+
+photo_system_start_timeout_worker()
+
+
+
+
+# ============================================================
+# END PHOTO RECEIVER SYSTEM
+# PRIVATE DM ONLY
+# ============================================================
+
+
+
+
+
+
+
 
 
 # END BOT 1 VIDEO & PHOTO RECEIVER
