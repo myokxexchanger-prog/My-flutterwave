@@ -4204,6 +4204,21 @@ def clip_format_size(size):
     return f"{int(size or 0) / (1024 * 1024):.2f} MB"
 
 
+def clip_build_user_media_caption(user, original_caption=None, media_label="Media"):
+    """Build a Telegram media caption identifying the original DM sender."""
+    full_name = clip_get_user_name(user)
+    username = clip_get_user_tag(user)
+    caption = (
+        f"<b>{media_label} daga user</b>\n"
+        f"<b>Suna:</b> {html.escape(full_name)}\n"
+        f"<b>Username:</b> {html.escape(username)}\n"
+        f"<b>User ID:</b> <code>{int(user.id)}</code>"
+    )
+    if original_caption:
+        caption += f"\n\n<b>Caption na user:</b> {html.escape(str(original_caption))}"
+    return caption[:1024]
+
+
 # ============================================================
 # ADULT CONTENT CAPTION CHECK
 # ============================================================
@@ -4364,7 +4379,8 @@ def clip_send_group_button(message):
     keyboard.add(
         InlineKeyboardButton(
             "🎬 SHIGA GROUP KA AIKA VIDEO",
-            url=invite_link
+            url=invite_link,
+            style="primary"
         )
     )
 
@@ -4424,8 +4440,8 @@ def bot1_clip_video_receiver(message):
 
     keyboard = InlineKeyboardMarkup()
     keyboard.row(
-        InlineKeyboardButton("EH🎬", callback_data=f"clipvideo_yes:{message.message_id}"),
-        InlineKeyboardButton("A'A❌", callback_data=f"clipvideo_no:{message.message_id}")
+        InlineKeyboardButton("EH🎬", callback_data=f"clipvideo_yes:{message.message_id}", style="primary"),
+        InlineKeyboardButton("A'A❌", callback_data=f"clipvideo_no:{message.message_id}", style="success")
     )
     prompt = bot.reply_to(
         message,
@@ -4464,7 +4480,11 @@ def bot1_clip_video_yes_callback(call):
         copied = bot.copy_message(
             chat_id=CLIP_CHANNEL_VIDEO,
             from_chat_id=message.chat.id,
-            message_id=message.message_id
+            message_id=message.message_id,
+            caption=clip_build_user_media_caption(
+                message.from_user, message.caption, "VIDEO"
+            ),
+            parse_mode="HTML"
         )
         # Edit the existing question (already replying to the original video)
         # into the established acknowledgement and remove the EH/A'A buttons.
@@ -7008,7 +7028,8 @@ def handle_ai_order_payment(
             help_markup.add(
                 telebot.types.InlineKeyboardButton(
                     text="ADMIN HELP",
-                    url=admin_help_url
+                    url=admin_help_url,
+                    style="primary"
                 )
             )
 
@@ -8646,7 +8667,7 @@ def group_clip_ai_review_receive_text(message):
 
 
 # ============================================================
-# END BOT1BLOCKS.PY System 1 VIDEO 
+# END BOT1BLOCKS.PY
 # ============================================================
 
 
@@ -8852,9 +8873,76 @@ def photo_system_get_open_task(task_id, checker_message):
         return None, None
     if int(payload.get("checker_message_id") or 0) != int(checker_message.message_id):
         return None, None
-    if payload.get("photo_admin_done") or payload.get("movie_order_created"):
+    if payload.get("photo_admin_done") or payload.get("movie_order_created") or payload.get("photo_admin_touched"):
         return None, None
+
+    # Claim the task as soon as any of the four checker buttons is used.
+    # The timeout worker will not forward a task that an admin has touched.
+    claim_conn = get_all_chat_db_conn()
+    claim_cur = None
+    try:
+        claim_cur = claim_conn.cursor()
+        claim_cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND status='check'
+              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
+        """, (json.dumps({
+            "photo_admin_touched": True,
+            "photo_admin_touched_at": datetime.now(timezone.utc).isoformat()
+        }), str(task_id)))
+        claimed = claim_cur.rowcount
+        claim_conn.commit()
+        if not claimed:
+            return None, None
+    except Exception:
+        claim_conn.rollback()
+        raise
+    finally:
+        if claim_cur:
+            claim_cur.close()
+        claim_conn.close()
+
+    payload["photo_admin_touched"] = True
     return row, payload
+
+
+def photo_system_mark_admin_touched(task_id):
+    """Atomically reserve the photo task for an admin decision before timeout relay."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND status='check'
+              AND COALESCE(payload->>'source','')='telegram_private_photo'
+              AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
+              AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
+        """, (
+            json.dumps({
+                "photo_admin_touched": True,
+                "photo_admin_touched_at": datetime.now(timezone.utc).isoformat()
+            }),
+            str(task_id)
+        ))
+        changed = cur.rowcount == 1
+        conn.commit()
+        return changed
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO SYSTEM ADMIN-TOUCH MARK FAILED task=%s", task_id)
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
 
 
 def photo_system_delete_original(payload):
@@ -8931,8 +9019,8 @@ def photo_system_receive_photo(message):
     name = photo_system_user_name(user)
     keyboard = types.InlineKeyboardMarkup()
     keyboard.row(
-        types.InlineKeyboardButton("EH🎬", callback_data=f"photo_yes:{message.message_id}"),
-        types.InlineKeyboardButton("Abu daban🔄", callback_data=f"photo_other:{message.message_id}")
+        types.InlineKeyboardButton("EH🎬", callback_data=f"photo_yes:{message.message_id}", style="primary"),
+        types.InlineKeyboardButton("Abu daban🔄", callback_data=f"photo_other:{message.message_id}", style="success")
     )
     prompt = bot.reply_to(
         message,
@@ -8960,11 +9048,13 @@ def photo_system_yes_callback(call):
         return
     message = entry["message"]
     try:
-        waiting = bot.send_message(
-            user_id,
-            "Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
-            "Ka jira minti kadan ina kan aikin🙏🥰",
-            reply_to_message_id=original_id
+        waiting = bot.edit_message_text(
+            "<b>Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
+            "Ka jira minti kadan ina kan aikin🙏🥰</b>",
+            chat_id=entry["prompt_chat_id"],
+            message_id=entry["prompt_message_id"],
+            parse_mode="HTML",
+            reply_markup=None
         )
         photo = message.photo[-1]
         task_id, payload = photo_system_create_task(
@@ -8999,7 +9089,34 @@ def photo_system_yes_callback(call):
         bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
 
 
-# "Abu daban" is intentionally reserved for a later feature. No callback is registered.
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_other:")))
+def photo_system_other_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    entry = _PHOTO_CONFIRMATIONS.get(user_id)
+    if not entry or int(entry["original_message_id"]) != original_id:
+        bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+        return
+    response = (
+        "<b>Yi Hakuri, idan wani abu daban kakeso ka tuntubi Admin</b>\n\n"
+        "<b>Ni aikina kawai kula da masu siyan fim</b>"
+    )
+    try:
+        bot.edit_message_text(
+            response,
+            chat_id=entry["prompt_chat_id"],
+            message_id=entry["prompt_message_id"],
+            parse_mode="HTML",
+            reply_markup=None
+        )
+        _PHOTO_CONFIRMATIONS.pop(user_id, None)
+        bot.answer_callback_query(call.id, "An karɓi zaɓinka.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM OTHER RESPONSE EDIT FAILED")
+        bot.answer_callback_query(call.id, "An kasa gyara sakon. Ka sake gwadawa.", show_alert=True)
+
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_film:")))
@@ -9011,6 +9128,9 @@ def photo_system_film_callback(call):
     row, payload = photo_system_get_open_task(task_id, call.message)
     if not row:
         bot.answer_callback_query(call.id, "Wannan aikin ya ƙare ko bai dace ba.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
         return
     operator_id = int(call.from_user.id)
     with _PHOTO_LOCK:
@@ -9044,6 +9164,9 @@ def photo_system_none_callback(call):
     if not row:
         bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
         return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
     try:
         photo_system_send_user_photo(
             payload,
@@ -9068,6 +9191,9 @@ def photo_system_unreleased_callback(call):
     if not row:
         bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
         return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
     try:
         photo_system_send_user_photo(
             payload,
@@ -9091,6 +9217,9 @@ def photo_system_leave_callback(call):
     row, payload = photo_system_get_open_task(task_id, call.message)
     if not row:
         bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
         return
     full_name = " ".join(x for x in (
         str(payload.get("first_name") or "").strip(),
@@ -9273,25 +9402,109 @@ def photo_system_timeout_worker():
             conn = get_all_chat_db_conn()
             cur = None
             try:
-                cur = conn.cursor()
+                cur = conn.cursor(cursor_factory=RealDictCursor)
                 cur.execute("""
-                    UPDATE tasks
-                    SET status='pending', updated_at=NOW(),
-                        payload=COALESCE(payload,'{}'::jsonb) ||
-                            %s::jsonb
+                    SELECT task_id, payload
+                    FROM tasks
                     WHERE status='check'
                       AND task_type='movie_identification'
                       AND COALESCE(payload->>'source','')='telegram_private_photo'
                       AND COALESCE(payload->>'photo_admin_done','false') <> 'true'
+                      AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+                      AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
                       AND created_at <= NOW() - INTERVAL '30 minutes'
-                """, (json.dumps({
-                    "photo_admin_timeout": True,
-                    "photo_admin_timeout_at": datetime.now(timezone.utc).isoformat()
-                }),))
-                changed = cur.rowcount
+                    ORDER BY created_at ASC
+                    LIMIT 25
+                    FOR UPDATE SKIP LOCKED
+                """)
+                rows = cur.fetchall() or []
+                forwarded = 0
+
+                for row in rows:
+                    task_id = str(row.get("task_id"))
+                    payload = group_clip_json_dict(row.get("payload"))
+
+                    # Recheck the decision markers while holding the task row lock.
+                    if (payload.get("photo_admin_done")
+                            or payload.get("photo_admin_touched")
+                            or payload.get("photo_forwarded_to_clip")):
+                        continue
+
+                    user_name = " ".join(
+                        x for x in (
+                            str(payload.get("first_name") or "").strip(),
+                            str(payload.get("last_name") or "").strip()
+                        ) if x
+                    ) or "Unknown"
+                    username = (
+                        "@" + str(payload.get("username"))
+                        if payload.get("username") else "Babu username"
+                    )
+                    original_caption = str(payload.get("caption") or "")
+                    clip_caption = (
+                        "<b>PHOTO DAGA USER — ADMIN BAI DUBA CIKIN MINTI 30 BA</b>\\n"
+                        "━━━━━━━━━━━━━━━━━━━━\\n"
+                        f"<b>Suna:</b> {group_clip_safe(user_name)}\\n"
+                        f"<b>Username:</b> {group_clip_safe(username)}\\n"
+                        f"<b>User ID:</b> <code>{int(payload.get('user_id') or row.get('user_id') or 0)}</code>"
+                    )
+                    if original_caption:
+                        clip_caption += f"\\n\\n<b>Caption na user:</b> {group_clip_safe(original_caption)}"
+                    clip_caption = clip_caption[:1024]
+
+                    photo_file_id = str(
+                        payload.get("photo_file_id")
+                        or payload.get("file_id_bot1")
+                        or ""
+                    )
+                    if not photo_file_id:
+                        logging.error("PHOTO TIMEOUT: task %s has no photo file_id; keeping status=check", task_id)
+                        continue
+
+                    # Forward the photo first. Only a successful Telegram send permits pending.
+                    sent = bot.send_photo(
+                        chat_id=CLIP_CHANNEL_VIDEO,
+                        photo=photo_file_id,
+                        caption=clip_caption,
+                        parse_mode="HTML"
+                    )
+
+                    payload_update = {
+                        "photo_admin_timeout": True,
+                        "photo_admin_timeout_at": datetime.now(timezone.utc).isoformat(),
+                        "photo_forwarded_to_clip": True,
+                        "photo_clip_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "photo_clip_message_id": int(sent.message_id),
+                        "telegram_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "telegram_message_id": int(sent.message_id),
+                        "source_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "source_message_id": int(sent.message_id),
+                        "file_type": "photo",
+                        "file_id_bot1": photo_file_id
+                    }
+                    cur.execute("""
+                        UPDATE tasks
+                        SET status='pending',
+                            updated_at=NOW(),
+                            payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb
+                        WHERE task_id=%s
+                          AND status='check'
+                          AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+                    """, (json.dumps(payload_update), task_id))
+                    if cur.rowcount:
+                        forwarded += 1
+                    else:
+                        logging.warning(
+                            "PHOTO TIMEOUT: task %s was no longer eligible after Clip delivery",
+                            task_id
+                        )
+
                 conn.commit()
-                if changed:
-                    logging.info("PHOTO SYSTEM TIMEOUT: %s tasks moved check -> pending", changed)
+                if forwarded:
+                    logging.info(
+                        "PHOTO SYSTEM TIMEOUT: %s photos forwarded to Clip and tasks moved check -> pending",
+                        forwarded
+                    )
             except Exception:
                 conn.rollback()
                 raise
@@ -9318,8 +9531,6 @@ def photo_system_start_timeout_worker():
 
 
 photo_system_start_timeout_worker()
-
-
 
 
 # ============================================================
