@@ -4094,6 +4094,7 @@ def movies_name_channel_handler(m):
 
 import os
 import re
+import html
 import logging
 import threading
 
@@ -8672,8 +8673,6 @@ def group_clip_ai_review_receive_text(message):
 
 
 
-
-
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -8876,36 +8875,6 @@ def photo_system_get_open_task(task_id, checker_message):
     if payload.get("photo_admin_done") or payload.get("movie_order_created") or payload.get("photo_admin_touched"):
         return None, None
 
-    # Claim the task as soon as any of the four checker buttons is used.
-    # The timeout worker will not forward a task that an admin has touched.
-    claim_conn = get_all_chat_db_conn()
-    claim_cur = None
-    try:
-        claim_cur = claim_conn.cursor()
-        claim_cur.execute("""
-            UPDATE tasks
-            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
-                updated_at=NOW()
-            WHERE task_id=%s
-              AND status='check'
-              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
-        """, (json.dumps({
-            "photo_admin_touched": True,
-            "photo_admin_touched_at": datetime.now(timezone.utc).isoformat()
-        }), str(task_id)))
-        claimed = claim_cur.rowcount
-        claim_conn.commit()
-        if not claimed:
-            return None, None
-    except Exception:
-        claim_conn.rollback()
-        raise
-    finally:
-        if claim_cur:
-            claim_cur.close()
-        claim_conn.close()
-
-    payload["photo_admin_touched"] = True
     return row, payload
 
 
