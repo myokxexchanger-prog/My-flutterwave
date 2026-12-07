@@ -1,4 +1,5 @@
 
+
 ## bot.py  (PostgreSQL SAFE – FULL FIX, nothing removed)
 
 import telebot
@@ -1391,6 +1392,7 @@ MOVIES_NAME = -1005672878790
 MOVIE_CHECKER = -1005720534930
 
 
+ADMIN_SHORT = -1006071517884
 AI_NOTIFICATION = -1006020936348 
 
 # Chats where this system must remain silent.
@@ -7429,7 +7431,6 @@ def ai_order_send_payment_notification(
 
 #END
 
-
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
 # PRIORITY:
@@ -8934,43 +8935,106 @@ def photo_system_admin_keyboard(task_id):
 
 def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title=None,
                                            movie_year=None, company=None):
-    """Send the original customer photo to the existing four-choice Movie Checker flow."""
-    user_id = int(payload["user_id"])
-    photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
-    if not photo_id:
-        raise ValueError("Photo task bai da photo_file_id.")
+    """Send one customer photo to Movie Checker; database claim prevents repeat sends."""
+    task_id = str(task_id)
 
-    details = [
-        "<b>🔎 AI PHOTO — ADMIN REVIEW REQUIRED</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"<b>User ID:</b> <code>{user_id}</code>",
-        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>",
-    ]
-    if movie_title:
-        details.append(f"<b>AI title:</b> {group_clip_safe(movie_title)}")
-    if movie_year:
-        details.append(f"<b>Year:</b> {int(movie_year)}")
-    if company:
-        details.append(f"<b>Company:</b> {group_clip_safe(company)}")
-    details.extend([
-        f"<b>Reason:</b> {group_clip_safe(reason)}",
-        "<b>Status:</b> ⚠️ NEEDS HUMAN REVIEW",
-        "<i>Admin: yi amfani da buttons ɗin da ke ƙasa kamar yadda aka saba.</i>"
-    ])
-    sent = bot.send_photo(
-        chat_id=MOVIE_CHECKER,
-        photo=photo_id,
-        caption="\\n".join(details)[:1024],
-        parse_mode="HTML",
-        reply_markup=photo_system_admin_keyboard(task_id)
-    )
+    # Reserve this task atomically BEFORE Telegram send. Multiple poller calls
+    # or bot workers cannot all pass this database condition.
+    claim_conn = get_all_chat_db_conn()
+    claim_cur = None
+    try:
+        claim_cur = claim_conn.cursor()
+        claim_cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND COALESCE(payload->>'photo_ai_review_sending','false') <> 'true'
+              AND COALESCE(payload->>'photo_ai_review_sent','false') <> 'true'
+              AND COALESCE(payload->>'photo_ai_review_send_failed','false') <> 'true'
+              AND COALESCE(payload->>'bot1_delivered','false') <> 'true'
+              AND COALESCE(payload->>'checker_message_id','') = ''
+            RETURNING task_id
+        """, (
+            json.dumps({
+                "photo_ai_review_sending": True,
+                "bot1_delivered": True
+            }),
+            task_id
+        ))
+        claimed = claim_cur.fetchone()
+        claim_conn.commit()
+    except Exception:
+        claim_conn.rollback()
+        logging.exception("PHOTO AI REVIEW SEND CLAIM FAILED task=%s", task_id)
+        raise
+    finally:
+        if claim_cur:
+            claim_cur.close()
+        claim_conn.close()
 
-    ack = photo_system_send_user_photo(
-        payload,
-        "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\\n\\n"
-        "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
-    )
+    if not claimed:
+        logging.info("PHOTO AI REVIEW DUPLICATE SUPPRESSED task=%s", task_id)
+        return None
+
+    sent = None
+    try:
+        user_id = int(payload["user_id"])
+        photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+        if not photo_id:
+            raise ValueError("Photo task bai da photo_file_id.")
+
+        details = [
+            "<b>🔎 AI PHOTO — ADMIN REVIEW REQUIRED</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"<b>User ID:</b> <code>{user_id}</code>",
+            f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>",
+        ]
+        if movie_title:
+            details.append(f"<b>AI title:</b> {group_clip_safe(movie_title)}")
+        if movie_year:
+            details.append(f"<b>Year:</b> {int(movie_year)}")
+        if company:
+            details.append(f"<b>Company:</b> {group_clip_safe(company)}")
+        details.extend([
+            f"<b>Reason:</b> {group_clip_safe(reason)}",
+            "<b>Status:</b> ⚠️ NEEDS HUMAN REVIEW",
+            "<i>Admin: yi amfani da buttons ɗin da ke ƙasa kamar yadda aka saba.</i>"
+        ])
+
+        # If Telegram rejects this send, release the claim so a later poll can retry.
+        sent = bot.send_photo(
+            chat_id=MOVIE_CHECKER,
+            photo=photo_id,
+            caption="\n".join(details)[:1024],
+            parse_mode="HTML",
+            reply_markup=photo_system_admin_keyboard(task_id)
+        )
+    except Exception as send_error:
+        # Telegram may have accepted the photo even if the client received a
+        # timeout/network error. NEVER release the claim automatically here:
+        # doing so can make the poller send the same checker photo repeatedly.
+        # Keep bot1_delivered=True and permanently suppress automatic retries.
+        try:
+            photo_system_update_task(task_id, {
+                "photo_ai_review_sending": False,
+                "photo_ai_review_sent": False,
+                "photo_ai_review_send_failed": True,
+                "photo_ai_review_send_error": str(send_error)[:1000],
+                "bot1_delivered": True
+            }, status="check")
+        except Exception:
+            logging.exception("PHOTO AI REVIEW FAILED-SEND STATE SAVE FAILED task=%s", task_id)
+        logging.exception("PHOTO AI REVIEW CHECKER SEND FAILED; AUTO-RETRY BLOCKED task=%s", task_id)
+        raise
+
+    # IMPORTANT: Commit the successful checker send BEFORE sending the user's
+    # acknowledgement. If the DM acknowledgement fails, never resend the checker
+    # photo on the next AI poll.
     photo_system_update_task(task_id, {
+        "bot1_delivered": True,
+        "photo_ai_review_sending": False,
+        "photo_ai_review_sent": True,
         "checker_chat_id": int(MOVIE_CHECKER),
         "checker_message_id": int(sent.message_id),
         "photo_admin_done": False,
@@ -8981,9 +9045,26 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         "photo_ai_match_type": str(payload.get("image_match_type") or ""),
         "photo_ai_title": movie_title,
         "photo_ai_year": movie_year,
-        "photo_ai_company": company,
-        "not_found_ack_message_id": int(ack.message_id)
+        "photo_ai_company": company
     }, status="check")
+
+    # The checker post is already marked sent. An acknowledgement failure must
+    # not clear that marker or trigger another checker post.
+    try:
+        ack = photo_system_send_user_photo(
+            payload,
+            "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
+            "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+        )
+        photo_system_update_task(task_id, {
+            "not_found_ack_message_id": int(ack.message_id)
+        })
+    except Exception:
+        logging.exception(
+            "PHOTO AI REVIEW USER ACK FAILED; checker post remains sent task=%s",
+            task_id
+        )
+
     return sent
 
 
@@ -9958,8 +10039,6 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
-
-
 
 
 
