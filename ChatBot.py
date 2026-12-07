@@ -4077,8 +4077,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -5066,10 +5064,19 @@ def group_clip_admin_short_get_media(message):
     return None
 
 
-def group_clip_admin_short_create_task(message, media):
+def group_clip_admin_short_create_task(message, media, relay_message=None):
     """Queue ADMIN_SHORT media for AI recognition without creating a customer order."""
     channel_id = int(message.chat.id)
     message_id = int(message.message_id)
+    relay_chat_id = int(relay_message.chat.id) if relay_message else channel_id
+    relay_message_id = int(relay_message.message_id) if relay_message else message_id
+    relay_media = media
+    if relay_message and getattr(relay_message, "photo", None):
+        relayed_photo = relay_message.photo[-1]
+        relay_media = dict(media)
+        relay_media["file_id"] = str(relayed_photo.file_id)
+        relay_media["file_unique_id"] = str(getattr(relayed_photo, "file_unique_id", "") or media.get("file_unique_id") or "")
+        relay_media["file_size"] = int(getattr(relayed_photo, "file_size", 0) or media.get("file_size") or 0)
     conn = get_all_chat_db_conn()
     cur = None
     try:
@@ -5105,15 +5112,19 @@ def group_clip_admin_short_create_task(message, media):
             "source_type": "admin_short_channel",
             "admin_short_chat_id": channel_id,
             "admin_short_message_id": message_id,
-            "telegram_chat_id": channel_id,
-            "telegram_message_id": message_id,
-            "file_id_bot1": media["file_id"],
-            "file_unique_id": media["file_unique_id"],
-            "file_size": int(media["file_size"] or 0),
-            "file_name": media.get("file_name"),
-            "mime_type": media["mime_type"],
-            "file_type": media["file_type"],
-            "media_type": media["media_type"],
+            "telegram_chat_id": relay_chat_id,
+            "telegram_message_id": relay_message_id,
+            "source_chat_id": relay_chat_id,
+            "source_message_id": relay_message_id,
+            "admin_short_relay_chat_id": relay_chat_id,
+            "admin_short_relay_message_id": relay_message_id,
+            "file_id_bot1": relay_media["file_id"],
+            "file_unique_id": relay_media["file_unique_id"],
+            "file_size": int(relay_media["file_size"] or 0),
+            "file_name": relay_media.get("file_name"),
+            "mime_type": relay_media["mime_type"],
+            "file_type": relay_media["file_type"],
+            "media_type": relay_media["media_type"],
             "caption": getattr(message, "caption", None) or "",
             "user_id": int(CLIP_ADMIN_ID),
             "username": None,
@@ -5124,7 +5135,8 @@ def group_clip_admin_short_create_task(message, media):
             "admin_short_result_sent": False
         }
         if media["media_type"] == "image":
-            payload["photo_file_id"] = media["file_id"]
+            payload["photo_file_id"] = relay_media["file_id"]
+            payload["admin_short_original_photo_file_id"] = media["file_id"]
 
         cur.execute("""
             INSERT INTO tasks (user_id,task_type,status,priority,payload)
@@ -5139,6 +5151,22 @@ def group_clip_admin_short_create_task(message, media):
                 updated_at=NOW()
             WHERE task_id=%s
         """, (json.dumps({"task_id": task_id}), task_id))
+
+        if media["media_type"] == "image":
+            cur.execute("""
+                INSERT INTO chat_messages (
+                    user_id,task_id,telegram_chat_id,telegram_message_id,
+                    direction,sender_type,message_type,content,file_id,file_unique_id,
+                    file_name,mime_type,file_size,language_code
+                )
+                VALUES (%s,%s,%s,%s,'incoming','user','photo',%s,%s,%s,NULL,'image/jpeg',%s,NULL)
+                ON CONFLICT DO NOTHING
+            """, (
+                int(CLIP_ADMIN_ID), task_id, relay_chat_id, relay_message_id,
+                getattr(message, "caption", None) or "",
+                relay_media["file_id"], relay_media["file_unique_id"],
+                int(relay_media["file_size"] or 0)
+            ))
         conn.commit()
         logging.info("ADMIN_SHORT AI TASK CREATED task=%s message=%s", task_id, message_id)
         return task_id, True
@@ -5161,7 +5189,23 @@ def group_clip_admin_short_channel_receiver(message):
         logging.info("ADMIN_SHORT ignored unsupported document message=%s", getattr(message, "message_id", None))
         return
     try:
-        task_id, created = group_clip_admin_short_create_task(message, media)
+        relay_message = None
+        if media["media_type"] == "image":
+            # Match the established video pipeline: copy media into Clip first,
+            # then store the copied Clip chat/message IDs in the AI task.
+            relay_message = bot.copy_message(
+                chat_id=int(CLIP_CHANNEL_VIDEO),
+                from_chat_id=int(message.chat.id),
+                message_id=int(message.message_id)
+            )
+        task_id, created = group_clip_admin_short_create_task(
+            message, media, relay_message=relay_message
+        )
+        if not created and relay_message:
+            try:
+                bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(relay_message.message_id))
+            except Exception:
+                logging.exception("DUPLICATE ADMIN_SHORT PHOTO RELAY CLEANUP FAILED")
         if created:
             logging.info("ADMIN_SHORT media queued for AI task=%s", task_id)
     except Exception:
@@ -9754,8 +9798,14 @@ def photo_system_process_completed_task(task_id, payload, result_json):
     )
 
 
-def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_message):
+def photo_system_create_task(
+    message, photo_file_id, photo_unique_id, waiting_message,
+    source_chat_id=None, source_message_id=None
+):
     user = message.from_user
+    # Bot2 must fetch the image from the Clip storage channel, just like videos.
+    source_chat_id = int(source_chat_id or message.chat.id)
+    source_message_id = int(source_message_id or message.message_id)
     conn = get_all_chat_db_conn()
     cur = None
     try:
@@ -9778,8 +9828,10 @@ def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_me
         payload = {
             "source": "telegram_private_photo",
             "source_type": "photo",
-            "telegram_chat_id": int(message.chat.id),
-            "telegram_message_id": int(message.message_id),
+            "telegram_chat_id": source_chat_id,
+            "telegram_message_id": source_message_id,
+            "source_chat_id": source_chat_id,
+            "source_message_id": source_message_id,
             "photo_file_id": str(photo_file_id),
             "file_id_bot1": str(photo_file_id),
             "file_unique_id": str(photo_unique_id or ""),
@@ -9795,6 +9847,8 @@ def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_me
             "user_photo_message_id": int(message.message_id),
             "user_video_chat_id": int(message.chat.id),
             "user_video_message_id": int(message.message_id),
+            "photo_clip_chat_id": source_chat_id,
+            "photo_clip_message_id": source_message_id,
             "ack_chat_id": int(message.chat.id),
             "ack_message_id": int(waiting_message.message_id),
             "checker_chat_id": int(MOVIE_CHECKER),
@@ -9825,7 +9879,7 @@ def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_me
             )
             VALUES (%s,%s,%s,%s,'incoming','user','photo',%s,%s,%s,NULL,'image/jpeg',0,%s)
         """, (
-            user.id, task_id, message.chat.id, message.message_id,
+            user.id, task_id, source_chat_id, source_message_id,
             message.caption or "", str(photo_file_id), str(photo_unique_id or ""),
             getattr(user, "language_code", None)
         ))
@@ -10044,7 +10098,24 @@ def photo_system_yes_callback(call):
         bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
         return
     message = entry["message"]
+    copied = None
     try:
+        # First relay the confirmed private photo into Clip, matching the
+        # established private-video pipeline. Bot2 will download this copy.
+        copied = bot.copy_message(
+            chat_id=int(CLIP_CHANNEL_VIDEO),
+            from_chat_id=int(message.chat.id),
+            message_id=int(message.message_id),
+            caption=clip_build_user_media_caption(
+                message.from_user, message.caption, "PHOTO"
+            ),
+            parse_mode="HTML"
+        )
+        copied_photos = getattr(copied, "photo", None) or []
+        if not copied_photos:
+            raise RuntimeError("An kwafi hoton zuwa Clip amma ba a samu photo file_id ba.")
+        clip_photo = copied_photos[-1]
+
         waiting = bot.edit_message_text(
             "<b>Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
             "Ka jira minti kadan ina kan aikin🙏🥰</b>",
@@ -10053,9 +10124,13 @@ def photo_system_yes_callback(call):
             parse_mode="HTML",
             reply_markup=None
         )
-        photo = message.photo[-1]
         task_id, payload = photo_system_create_task(
-            message, photo.file_id, photo.file_unique_id, waiting
+            message,
+            clip_photo.file_id,
+            getattr(clip_photo, "file_unique_id", ""),
+            waiting,
+            source_chat_id=int(CLIP_CHANNEL_VIDEO),
+            source_message_id=int(copied.message_id)
         )
         payload["task_id"] = task_id
         photo_system_update_task(task_id, {
@@ -10074,6 +10149,11 @@ def photo_system_yes_callback(call):
         bot.answer_callback_query(call.id, "An karɓi hoton. AI na bincikawa.")
     except Exception:
         logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
+        if copied is not None:
+            try:
+                bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(copied.message_id))
+            except Exception:
+                logging.exception("PHOTO CONFIRM FAILURE CLIP COPY CLEANUP FAILED")
         bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
 
 
@@ -10566,6 +10646,8 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
+
+
 
 
 
