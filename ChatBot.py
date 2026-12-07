@@ -1,5 +1,4 @@
 
-
 ## bot.py  (PostgreSQL SAFE – FULL FIX, nothing removed)
 
 import telebot
@@ -4076,6 +4075,10 @@ def movies_name_channel_handler(m):
 
 
 
+
+
+
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4624,6 +4627,7 @@ CLIP_REPORT_ID = AD_REPORT
 # You can change either ID here at any time without editing other functions.
 MOVIES_NAME = -1005672878790
 MOVIE_CHECKER = -1005720534930
+ADMIN_SHORT = -1006071517884
 
 CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_BAN_SECONDS = 24 * 60 * 60
@@ -5014,6 +5018,290 @@ def group_clip_create_task(message, video_info, ack_message,
 
 
 # ============================================================
+# ADMIN_SHORT — CHANNEL MEDIA -> AI TASK ONLY (NO ORDER/PAYMENT)
+# Only posts inside this channel are accepted by this route.
+# Private DM users continue through the original paid workflow.
+# ============================================================
+
+def group_clip_admin_short_get_media(message):
+    if getattr(message, "video", None):
+        item = message.video
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": None,
+            "mime_type": getattr(item, "mime_type", None) or "video/mp4",
+            "file_type": "video",
+            "media_type": "video"
+        }
+
+    if getattr(message, "document", None):
+        item = message.document
+        mime = str(getattr(item, "mime_type", "") or "").lower()
+        if not mime.startswith("video/"):
+            return None
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": getattr(item, "file_name", None),
+            "mime_type": getattr(item, "mime_type", None) or "video/mp4",
+            "file_type": "document_video",
+            "media_type": "video"
+        }
+
+    photos = getattr(message, "photo", None)
+    if photos:
+        item = photos[-1]
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": None,
+            "mime_type": "image/jpeg",
+            "file_type": "photo",
+            "media_type": "image"
+        }
+    return None
+
+
+def group_clip_admin_short_create_task(message, media):
+    """Queue ADMIN_SHORT media for AI recognition without creating a customer order."""
+    channel_id = int(message.chat.id)
+    message_id = int(message.message_id)
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT task_id
+            FROM tasks
+            WHERE payload->>'source'='admin_short'
+              AND payload->>'admin_short_chat_id'=%s
+              AND payload->>'admin_short_message_id'=%s
+            ORDER BY created_at DESC
+            LIMIT 1
+        """, (str(channel_id), str(message_id)))
+        existing = cur.fetchone()
+        if existing:
+            conn.rollback()
+            return str(existing[0]), False
+
+        cur.execute("""
+            INSERT INTO customers (
+                user_id, username, first_name, last_name,
+                first_seen_at, last_interaction_at, total_messages, updated_at
+            )
+            VALUES (%s,NULL,'ADMIN_SHORT','CHANNEL',NOW(),NOW(),1,NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                last_interaction_at=NOW(),
+                total_messages=customers.total_messages+1,
+                updated_at=NOW()
+        """, (int(CLIP_ADMIN_ID),))
+
+        payload = {
+            "source": "admin_short",
+            "source_type": "admin_short_channel",
+            "admin_short_chat_id": channel_id,
+            "admin_short_message_id": message_id,
+            "telegram_chat_id": channel_id,
+            "telegram_message_id": message_id,
+            "file_id_bot1": media["file_id"],
+            "file_unique_id": media["file_unique_id"],
+            "file_size": int(media["file_size"] or 0),
+            "file_name": media.get("file_name"),
+            "mime_type": media["mime_type"],
+            "file_type": media["file_type"],
+            "media_type": media["media_type"],
+            "caption": getattr(message, "caption", None) or "",
+            "user_id": int(CLIP_ADMIN_ID),
+            "username": None,
+            "first_name": "ADMIN_SHORT",
+            "last_name": "CHANNEL",
+            "bot1_delivered": False,
+            "movie_order_created": False,
+            "admin_short_result_sent": False
+        }
+        if media["media_type"] == "image":
+            payload["photo_file_id"] = media["file_id"]
+
+        cur.execute("""
+            INSERT INTO tasks (user_id,task_type,status,priority,payload)
+            VALUES (%s,'movie_identification','pending',5,%s::jsonb)
+            RETURNING task_id
+        """, (int(CLIP_ADMIN_ID), json.dumps(payload, ensure_ascii=False)))
+        task_id = str(cur.fetchone()[0])
+        payload["task_id"] = task_id
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps({"task_id": task_id}), task_id))
+        conn.commit()
+        logging.info("ADMIN_SHORT AI TASK CREATED task=%s message=%s", task_id, message_id)
+        return task_id, True
+    except Exception:
+        conn.rollback()
+        logging.exception("ADMIN_SHORT TASK CREATION FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+@bot.channel_post_handler(content_types=["video", "photo", "document"])
+def group_clip_admin_short_channel_receiver(message):
+    if not message or not message.chat or int(message.chat.id) != int(ADMIN_SHORT):
+        return
+    media = group_clip_admin_short_get_media(message)
+    if not media:
+        logging.info("ADMIN_SHORT ignored unsupported document message=%s", getattr(message, "message_id", None))
+        return
+    try:
+        task_id, created = group_clip_admin_short_create_task(message, media)
+        if created:
+            logging.info("ADMIN_SHORT media queued for AI task=%s", task_id)
+    except Exception:
+        logging.exception("ADMIN_SHORT MEDIA RECEIVE FAILED")
+        try:
+            bot.send_message(
+                int(ADMIN_SHORT),
+                "❌ An kasa saka wannan hoto/bidiyo cikin tsarin binciken AI. "
+                "An rubuta kuskuren a log."
+            )
+        except Exception:
+            logging.exception("ADMIN_SHORT FAILURE NOTICE FAILED")
+
+
+def group_clip_admin_short_send_ai_result(task_id, payload, result_json):
+    """
+    Publish the complete AI result as readable text in ADMIN_SHORT.
+    This path deliberately does not search the movie catalogue, create orders,
+    create payment links, or send anything to a customer.
+    """
+    payload = group_clip_json_dict(payload)
+    result_json = group_clip_json_dict(result_json)
+    if not result_json:
+        raise ValueError("ADMIN_SHORT AI result bai ƙunshi bayanai ba.")
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    claimed = False
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND COALESCE(payload->>'admin_short_result_sent','false') <> 'true'
+              AND COALESCE(payload->>'admin_short_result_sending','false') <> 'true'
+        """, (json.dumps({"admin_short_result_sending": True}), str(task_id)))
+        claimed = cur.rowcount == 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    if not claimed:
+        return
+
+    try:
+        rendered = json.dumps(result_json, ensure_ascii=False, indent=2, default=str)
+        header = (
+            "🎬 AI MOVIE IDENTIFICATION RESULT\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"Task ID: {task_id}\n"
+            "Source: ADMIN_SHORT\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+        )
+        # Telegram message limit is 4096 characters. Keep a safety margin.
+        chunks = []
+        remaining = header + rendered
+        while remaining:
+            if len(remaining) <= 3600:
+                chunks.append(remaining)
+                break
+            split_at = remaining.rfind("\n", 0, 3600)
+            if split_at < 1000:
+                split_at = 3600
+            chunks.append(remaining[:split_at])
+            remaining = remaining[split_at:].lstrip("\n")
+
+        sent_ids = []
+        for index, chunk in enumerate(chunks, start=1):
+            prefix = f"[{index}/{len(chunks)}]\n" if len(chunks) > 1 else ""
+            sent = bot.send_message(
+                int(ADMIN_SHORT),
+                prefix + chunk,
+                disable_web_page_preview=True
+            )
+            sent_ids.append(int(sent.message_id))
+            time.sleep(0.4)
+
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (json.dumps({
+                "admin_short_result_sending": False,
+                "admin_short_result_sent": True,
+                "admin_short_result_message_ids": sent_ids,
+                "bot1_delivered": True,
+                "movie_order_created": False
+            }), str(task_id)))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+    except Exception as send_error:
+        logging.exception("ADMIN_SHORT AI RESULT SEND FAILED task=%s", task_id)
+        try:
+            conn = get_all_chat_db_conn()
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    UPDATE tasks
+                    SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                        updated_at=NOW()
+                    WHERE task_id=%s
+                """, (json.dumps({
+                    "admin_short_result_sending": False,
+                    "admin_short_result_send_failed": True,
+                    "admin_short_result_send_error": str(send_error)[:1000],
+                    "bot1_delivered": True
+                }), str(task_id)))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if cur:
+                    cur.close()
+                conn.close()
+        except Exception:
+            logging.exception("ADMIN_SHORT FAILED RESULT STATE SAVE FAILED task=%s", task_id)
+        raise
+
+
+# ============================================================
 # 10. AI RESULT EXTRACTION
 # ============================================================
 def group_clip_extract_ai_movie(result):
@@ -5327,24 +5615,73 @@ def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_
         conn.close()
 
 
+def group_clip_ensure_order_message_table(conn):
+    """
+    Durable message history for each order.
+    This supplements the existing tasks.payload fields and makes repeated
+    View Orders presses able to find every earlier payment DM.
+    """
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_order_payment_messages (
+                order_id TEXT NOT NULL,
+                user_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                deleted_at TIMESTAMPTZ,
+                PRIMARY KEY (order_id, user_id, message_id)
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bot_order_payment_messages_lookup
+            ON bot_order_payment_messages (order_id, user_id)
+        """)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
 def group_clip_delete_previous_order_message(order_id, user_id):
-    """Delete every previously recorded payment/order DM for this order."""
+    """
+    Delete every earlier payment/order DM for this exact order.
+    Reads the durable message ledger and legacy task payloads so messages
+    created before this fix are also removed.
+    """
+    order_id = str(order_id)
+    user_id = int(user_id)
     conn = get_all_chat_db_conn()
     cur = None
     message_ids = set()
     try:
+        group_clip_ensure_order_message_table(conn)
         cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute("""
+            SELECT message_id
+            FROM bot_order_payment_messages
+            WHERE order_id=%s AND user_id=%s AND deleted_at IS NULL
+        """, (order_id, user_id))
+        for row in cur.fetchall() or []:
+            if row.get("message_id"):
+                message_ids.add(int(row["message_id"]))
+
+        # Backward compatibility: recover payment message IDs saved by older
+        # versions in the original order task and tasks linked to this order.
         cur.execute("""
             SELECT payload
             FROM tasks
             WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
                OR payload->>'bot_order_id'=%s
-        """, (str(order_id), str(order_id)))
+        """, (order_id, order_id))
         for row in cur.fetchall() or []:
             payload = group_clip_json_dict(row.get("payload"))
             chat_id = int(payload.get("order_message_chat_id") or user_id)
             message_id = payload.get("order_message_id")
-            if message_id and chat_id == int(user_id):
+            if message_id and chat_id == user_id:
                 message_ids.add(int(message_id))
     except Exception:
         logging.exception("PREVIOUS ORDER MESSAGE LOOKUP FAILED order=%s", order_id)
@@ -5353,22 +5690,72 @@ def group_clip_delete_previous_order_message(order_id, user_id):
             cur.close()
         conn.close()
 
+    deleted_ids = set()
     for message_id in message_ids:
         try:
-            bot.delete_message(int(user_id), message_id)
+            bot.delete_message(user_id, int(message_id))
+            deleted_ids.add(int(message_id))
         except Exception:
-            logging.info("Old order DM already absent or cannot be deleted: order=%s message=%s",
-                         order_id, message_id)
+            # Telegram returns an error when the message is already deleted,
+            # too old, or otherwise unavailable. Continue with the other IDs.
+            logging.info(
+                "Old order DM already absent or cannot be deleted: order=%s message=%s",
+                order_id, message_id
+            )
+
+    # Mark successfully deleted ledger entries and clear the legacy task pointer.
+    if deleted_ids:
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            group_clip_ensure_order_message_table(conn)
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE bot_order_payment_messages
+                SET deleted_at=NOW()
+                WHERE order_id=%s AND user_id=%s AND message_id = ANY(%s)
+            """, (order_id, user_id, list(deleted_ids)))
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||
+                    '{"order_message_id":null}'::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+                   OR payload->>'bot_order_id'=%s
+            """, (order_id, order_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logging.exception("ORDER MESSAGE DELETE LEDGER UPDATE FAILED order=%s", order_id)
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
 
 
 def group_clip_save_order_message(order_id, user_id, sent):
-    """Persist the latest payment DM against every task referring to this order."""
+    """Persist each new payment DM in both the durable ledger and legacy task payload."""
     if not sent:
         return
+    order_id = str(order_id)
+    user_id = int(user_id)
+    message_id = int(sent.message_id)
+
     conn = get_all_chat_db_conn()
     cur = None
     try:
+        group_clip_ensure_order_message_table(conn)
         cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO bot_order_payment_messages
+                (order_id,user_id,message_id,created_at,deleted_at)
+            VALUES (%s,%s,%s,NOW(),NULL)
+            ON CONFLICT (order_id,user_id,message_id)
+            DO UPDATE SET deleted_at=NULL
+        """, (order_id, user_id, message_id))
+
+        # Keep the original task payload fields for compatibility with all
+        # existing order recovery and delivery code.
         cur.execute("""
             UPDATE tasks
             SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
@@ -5376,9 +5763,9 @@ def group_clip_save_order_message(order_id, user_id, sent):
             WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
                OR payload->>'bot_order_id'=%s
         """, (json.dumps({
-            "order_message_chat_id": int(user_id),
-            "order_message_id": int(sent.message_id)
-        }), str(order_id), str(order_id)))
+            "order_message_chat_id": user_id,
+            "order_message_id": message_id
+        }), order_id, order_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -5568,7 +5955,7 @@ def group_clip_view_pending_orders(call):
             )
         except Exception:
             logging.exception("VIEW ORDERS LOADING BUTTON UPDATE FAILED")
-        bot.answer_callback_query(call.id,"Ana loda pending orders ɗinka...")
+        bot.answer_callback_query(call.id, "Ana loda pending orders ɗinka...")
         conn = get_all_chat_db_conn()
         cur = None
         try:
@@ -5579,31 +5966,83 @@ def group_clip_view_pending_orders(call):
                 FROM bot_order o LEFT JOIN tasks t ON t.task_id=o.task_id
                 WHERE o.user_id=%s AND o.paid=0 AND o.type='AI order'
                 ORDER BY o.created_at ASC
-            """,(user_id,))
-            orders = cur.fetchall()
+            """, (user_id,))
+            orders = cur.fetchall() or []
         finally:
-            if cur: cur.close()
+            if cur:
+                cur.close()
             conn.close()
-        try: bot.delete_message(call.message.chat.id,call.message.message_id)
-        except Exception: logging.exception("VIEW ORDERS MESSAGE DELETE FAILED")
+
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            logging.exception("VIEW ORDERS MESSAGE DELETE FAILED")
+
         if not orders:
-            bot.send_message(user_id,"Babu pending orders a yanzu.")
+            bot.send_message(user_id, "Babu pending orders a yanzu.")
             return
+
+        sent_count = 0
+        failures = []
         for order in orders:
-            payload = group_clip_json_dict(order.get("payload"))
-            old_dm_id = payload.get("blocked_dm_message_id")
-            if old_dm_id:
-                try: bot.delete_message(user_id,int(old_dm_id))
-                except Exception: pass
-            oid, amount = str(order["id"]), int(order["amount"] or 0)
-            title = order.get("selected_movie_title") or "Complete"
-            year = int(order.get("selected_movie_year") or 0)
-            link = group_clip_create_payment_link(user_id,oid,amount,f"{title} ({year})")
-            group_clip_send_payment_to_user(user_id,oid,amount,title,year,link,payload=payload)
-    except Exception:
-        logging.exception("VIEW PENDING AI ORDERS FAILED")
-        try: bot.send_message(user_id,"An samu matsala wajen nuna pending orders. Ka sake gwadawa.")
-        except Exception: pass
+            oid = str(order["id"])
+            try:
+                payload = group_clip_json_dict(order.get("payload"))
+                old_dm_id = payload.get("blocked_dm_message_id")
+                if old_dm_id:
+                    try:
+                        bot.delete_message(user_id, int(old_dm_id))
+                    except Exception:
+                        logging.info("OLD PENDING BLOCK NOTICE NOT DELETED user=%s message=%s",
+                                     user_id, old_dm_id)
+
+                amount = int(order["amount"] or 0)
+                title = order.get("selected_movie_title") or "Complete"
+                year = int(order.get("selected_movie_year") or 0)
+                link = group_clip_create_payment_link(
+                    user_id, oid, amount, f"{title} ({year})"
+                )
+                group_clip_delete_previous_order_message(oid, user_id)
+                sent = group_clip_send_payment_to_user(
+                    user_id, oid, amount, title, year, link, payload=payload
+                )
+                group_clip_save_order_message(oid, user_id, sent)
+                sent_count += 1
+            except Exception as order_error:
+                logging.exception("VIEW PENDING ORDER FAILED user=%s order=%s", user_id, oid)
+                failures.append((oid, str(order_error)[:500]))
+            # Avoid hammering Telegram when a customer has many pending orders.
+            time.sleep(1.0)
+
+        if failures:
+            details = "\n".join(
+                f"Order: {oid} — {reason}" for oid, reason in failures[:15]
+            )
+            try:
+                bot.send_message(
+                    CLIP_ADMIN_ID,
+                    "<b>⚠️ VIEW PENDING ORDERS — PARTIAL FAILURE</b>\n"
+                    f"<b>User ID:</b> <code>{user_id}</code>\n"
+                    f"<b>Successfully sent:</b> {sent_count}/{len(orders)}\n"
+                    f"<b>Failed:</b> {len(failures)}\n\n"
+                    f"<code>{group_clip_safe(details)[:3000]}</code>",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                logging.exception("VIEW PENDING ORDERS ADMIN ERROR NOTICE FAILED")
+
+    except Exception as error:
+        logging.exception("VIEW PENDING AI ORDERS FAILED user=%s", user_id)
+        try:
+            bot.send_message(
+                CLIP_ADMIN_ID,
+                "<b>❌ VIEW PENDING ORDERS — SYSTEM ERROR</b>\\n"
+                f"<b>User ID:</b> <code>{user_id}</code>\\n"
+                f"<code>{group_clip_safe(str(error)[:3000])}</code>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            logging.exception("VIEW PENDING ORDERS SYSTEM ERROR ADMIN NOTICE FAILED")
 
 
 
@@ -5756,6 +6195,12 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     user_id = int(payload["user_id"])
     group_clip_debug("An samu COMPLETE daga AI — an fara karanta sakamakon", task_id,
                      {"user_id": user_id, "result_json": result_json})
+
+    # ADMIN_SHORT is a free information-only route. Never enter catalogue
+    # matching, bot_order creation, Flutterwave, wallet, or customer delivery.
+    if str(payload.get("source") or "") == "admin_short":
+        group_clip_admin_short_send_ai_result(task_id, payload, result_json)
+        return
 
     if str(payload.get("source") or "") == "telegram_private_photo" or str(payload.get("media_type") or "").lower() == "image":
         photo_system_process_completed_task(task_id, payload, result_json)
@@ -5951,6 +6396,87 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     logging.info("AI MOVIE ORDER SENT: task=%s order=%s",task_id,order_id)
     group_clip_debug("An kammala duk matakai — user ya samu payment link",task_id,
                      {"order_id":order_id,"user_id":user_id})
+
+
+# ============================================================
+# ADMIN COMMAND — DELETE ALL UNPAID ORDERS FOR ONE USER
+# Usage:
+# /aioders delete
+# USER_ID
+# Paid orders (paid=1) are never deleted.
+# ============================================================
+
+@bot.message_handler(commands=["aioders"])
+def group_clip_admin_delete_pending_orders(message):
+    if not message.from_user or int(message.from_user.id) != int(CLIP_ADMIN_ID):
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) != 3 or parts[1].casefold() != "delete":
+        bot.reply_to(
+            message,
+            "<b>Amfani:</b>\n"
+            "/aioders delete\n"
+            "USER_ID\n\n"
+            "<b>Misali:</b>\n"
+            "/aioders delete\n"
+            "123456789",
+            parse_mode="HTML"
+        )
+        return
+
+    try:
+        target_user_id = int(parts[2])
+        if target_user_id <= 0:
+            raise ValueError("User ID bai dace ba.")
+
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            # Delete child rows first; the paid=0 filter protects every paid order.
+            cur.execute("""
+                DELETE FROM bot_order_items
+                WHERE order_id IN (
+                    SELECT id FROM bot_order
+                    WHERE user_id=%s AND paid=0
+                )
+            """, (target_user_id,))
+            deleted_items = int(cur.rowcount or 0)
+
+            cur.execute("""
+                DELETE FROM bot_order
+                WHERE user_id=%s AND paid=0
+            """, (target_user_id,))
+            deleted_orders = int(cur.rowcount or 0)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+        bot.reply_to(
+            message,
+            "<b>✅ AN GOGE PENDING ORDERS</b>\n"
+            f"<b>User ID:</b> <code>{target_user_id}</code>\n"
+            f"<b>Orders da aka goge:</b> {deleted_orders}\n"
+            f"<b>Order items da aka goge:</b> {deleted_items}\n"
+            "<b>Paid orders:</b> Ba a taɓa su ba.",
+            parse_mode="HTML"
+        )
+    except ValueError as error:
+        bot.reply_to(message, f"<b>❌ {group_clip_safe(error)}</b>", parse_mode="HTML")
+    except Exception as error:
+        logging.exception("ADMIN DELETE PENDING ORDERS FAILED user=%s", parts[2] if len(parts) > 2 else "unknown")
+        bot.reply_to(
+            message,
+            "<b>❌ An kasa goge pending orders.</b>\n"
+            f"{group_clip_safe(str(error)[:1500])}",
+            parse_mode="HTML"
+        )
 
 
 # ============================================================
@@ -7430,6 +7956,7 @@ def ai_order_send_payment_notification(
         return False
 
 #END
+
 
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
