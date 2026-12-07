@@ -4461,12 +4461,13 @@ def bot1_clip_video_receiver(message):
         reply_markup=keyboard
     )
     with _CLIP_VIDEO_CONFIRM_LOCK:
-        _CLIP_VIDEO_CONFIRMATIONS[int(message.from_user.id)] = {
+        _CLIP_VIDEO_CONFIRMATIONS[(int(message.from_user.id), int(message.message_id))] = {
             "message": message,
             "video_info": video_info,
             "prompt_chat_id": int(prompt.chat.id),
             "prompt_message_id": int(prompt.message_id),
-            "original_message_id": int(message.message_id)
+            "original_message_id": int(message.message_id),
+            "processing": False
         }
 
 
@@ -4479,11 +4480,15 @@ def bot1_clip_video_yes_callback(call):
     user_id = int(call.from_user.id)
     original_id = int(call.data.split(":", 1)[1])
     with _CLIP_VIDEO_CONFIRM_LOCK:
-        entry = _CLIP_VIDEO_CONFIRMATIONS.get(user_id)
-        if not entry or int(entry["original_message_id"]) != original_id:
+        entry_key = (user_id, original_id)
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(entry_key)
+        if not entry:
             bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
             return
-        _CLIP_VIDEO_CONFIRMATIONS.pop(user_id, None)
+        if entry.get("processing"):
+            bot.answer_callback_query(call.id, "Ana sarrafa wannan aikin yanzu.", show_alert=True)
+            return
+        entry["processing"] = True
 
     message = entry["message"]
     video_info = entry["video_info"]
@@ -4522,6 +4527,8 @@ def bot1_clip_video_yes_callback(call):
                 logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
             bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
             return
+        with _CLIP_VIDEO_CONFIRM_LOCK:
+            _CLIP_VIDEO_CONFIRMATIONS.pop((user_id, original_id), None)
         bot.answer_callback_query(call.id, "An karɓi bidiyon. Mun fara bincike.")
         try:
             bot.edit_message_reply_markup(
@@ -4554,6 +4561,10 @@ def bot1_clip_video_yes_callback(call):
                 bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
         except Exception:
             logging.exception("CONFIRMED VIDEO ORPHAN COPY CLEANUP FAILED")
+        with _CLIP_VIDEO_CONFIRM_LOCK:
+            failed_entry = _CLIP_VIDEO_CONFIRMATIONS.get((user_id, original_id))
+            if failed_entry:
+                failed_entry["processing"] = False
         bot.answer_callback_query(call.id, "An samu matsala. Ka sake gwadawa.", show_alert=True)
 
 
@@ -4566,11 +4577,12 @@ def bot1_clip_video_no_callback(call):
     user_id = int(call.from_user.id)
     original_id = int(call.data.split(":", 1)[1])
     with _CLIP_VIDEO_CONFIRM_LOCK:
-        entry = _CLIP_VIDEO_CONFIRMATIONS.get(user_id)
-        if not entry or int(entry["original_message_id"]) != original_id:
+        entry_key = (user_id, original_id)
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(entry_key)
+        if not entry:
             bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
             return
-        _CLIP_VIDEO_CONFIRMATIONS.pop(user_id, None)
+        _CLIP_VIDEO_CONFIRMATIONS.pop(entry_key, None)
     response = (
         "Kayi Hakuri Umarnin da nake kai yanzu shine Dubawa customer gajeran video idan sun turo\n\n"
         "Idan ba wannan ne nufin ka ba to ya fita a Hurumin aikina\n"
@@ -8002,6 +8014,7 @@ def ai_order_send_payment_notification(
 #END
 
 
+
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
 # PRIORITY:
@@ -9455,6 +9468,7 @@ PHOTO_CHECK_TIMEOUT_SECONDS = 30 * 60
 PHOTO_CHECK_POLL_SECONDS = 60
 
 _PHOTO_CONFIRMATIONS = {}
+_PHOTO_CONFIRM_LOCK = threading.RLock()
 _PHOTO_ADMIN_SESSIONS = {}
 _PHOTO_TASK_LOCKS = {}
 _PHOTO_LOCK = threading.RLock()
@@ -10079,12 +10093,14 @@ def photo_system_receive_photo(message):
         "Shin hoton na wani fim ne da kake son siya?",
         reply_markup=keyboard
     )
-    _PHOTO_CONFIRMATIONS[int(user.id)] = {
-        "message": message,
-        "prompt_chat_id": int(prompt.chat.id),
-        "prompt_message_id": int(prompt.message_id),
-        "original_message_id": int(message.message_id)
-    }
+    with _PHOTO_CONFIRM_LOCK:
+        _PHOTO_CONFIRMATIONS[(int(user.id), int(message.message_id))] = {
+            "message": message,
+            "prompt_chat_id": int(prompt.chat.id),
+            "prompt_message_id": int(prompt.message_id),
+            "original_message_id": int(message.message_id),
+            "processing": False
+        }
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_yes:")))
@@ -10093,10 +10109,16 @@ def photo_system_yes_callback(call):
         return
     user_id = int(call.from_user.id)
     original_id = int(call.data.split(":", 1)[1])
-    entry = _PHOTO_CONFIRMATIONS.get(user_id)
-    if not entry or int(entry["original_message_id"]) != original_id:
-        bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
-        return
+    entry_key = (user_id, original_id)
+    with _PHOTO_CONFIRM_LOCK:
+        entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        if entry.get("processing"):
+            bot.answer_callback_query(call.id, "Ana sarrafa wannan hoton yanzu.", show_alert=True)
+            return
+        entry["processing"] = True
     message = entry["message"]
     copied = None
     try:
@@ -10111,11 +10133,6 @@ def photo_system_yes_callback(call):
             ),
             parse_mode="HTML"
         )
-        copied_photos = getattr(copied, "photo", None) or []
-        if not copied_photos:
-            raise RuntimeError("An kwafi hoton zuwa Clip amma ba a samu photo file_id ba.")
-        clip_photo = copied_photos[-1]
-
         waiting = bot.edit_message_text(
             "<b>Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
             "Ka jira minti kadan ina kan aikin🙏🥰</b>",
@@ -10126,8 +10143,8 @@ def photo_system_yes_callback(call):
         )
         task_id, payload = photo_system_create_task(
             message,
-            clip_photo.file_id,
-            getattr(clip_photo, "file_unique_id", ""),
+            message.photo[-1].file_id,
+            getattr(message.photo[-1], "file_unique_id", ""),
             waiting,
             source_chat_id=int(CLIP_CHANNEL_VIDEO),
             source_message_id=int(copied.message_id)
@@ -10137,7 +10154,8 @@ def photo_system_yes_callback(call):
             "media_type": "image",
             "photo_ai_queued": True
         })
-        _PHOTO_CONFIRMATIONS.pop(user_id, None)
+        with _PHOTO_CONFIRM_LOCK:
+            _PHOTO_CONFIRMATIONS.pop(entry_key, None)
         try:
             bot.edit_message_reply_markup(
                 chat_id=call.message.chat.id,
@@ -10154,6 +10172,10 @@ def photo_system_yes_callback(call):
                 bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(copied.message_id))
             except Exception:
                 logging.exception("PHOTO CONFIRM FAILURE CLIP COPY CLEANUP FAILED")
+        with _PHOTO_CONFIRM_LOCK:
+            failed_entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+            if failed_entry:
+                failed_entry["processing"] = False
         bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
 
 
@@ -10163,10 +10185,12 @@ def photo_system_other_callback(call):
         return
     user_id = int(call.from_user.id)
     original_id = int(call.data.split(":", 1)[1])
-    entry = _PHOTO_CONFIRMATIONS.get(user_id)
-    if not entry or int(entry["original_message_id"]) != original_id:
-        bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
-        return
+    entry_key = (user_id, original_id)
+    with _PHOTO_CONFIRM_LOCK:
+        entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
     response = (
         "<b>Yi Hakuri, idan wani abu daban kakeso ka tuntubi Admin</b>\n\n"
         "<b>Ni aikina kawai kula da masu siyan fim</b>"
@@ -10179,7 +10203,8 @@ def photo_system_other_callback(call):
             parse_mode="HTML",
             reply_markup=None
         )
-        _PHOTO_CONFIRMATIONS.pop(user_id, None)
+        with _PHOTO_CONFIRM_LOCK:
+            _PHOTO_CONFIRMATIONS.pop(entry_key, None)
         bot.answer_callback_query(call.id, "An karɓi zaɓinka.")
     except Exception:
         logging.exception("PHOTO SYSTEM OTHER RESPONSE EDIT FAILED")
