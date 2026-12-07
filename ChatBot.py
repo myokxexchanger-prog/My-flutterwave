@@ -4074,7 +4074,6 @@ def movies_name_channel_handler(m):
 
 
 
-
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4439,6 +4438,15 @@ def bot1_clip_video_receiver(message):
         clip_reply_adult_content(message)
         return
 
+    try:
+        if group_clip_pending_count(message.from_user.id) >= 10:
+            group_clip_send_pending_limit_notice(message)
+            return
+    except Exception:
+        logging.exception("VIDEO PENDING LIMIT PRE-CHECK FAILED")
+        bot.reply_to(message, "An samu matsala wajen duba pending orders. Ka sake gwadawa anjima.")
+        return
+
     keyboard = InlineKeyboardMarkup()
     keyboard.row(
         InlineKeyboardButton("EH🎬", callback_data=f"clipvideo_yes:{message.message_id}", style="primary"),
@@ -4511,19 +4519,6 @@ def bot1_clip_video_yes_callback(call):
                 logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
             bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
             return
-        try:
-            if group_clip_pending_count(message.from_user.id) >= 10:
-                group_clip_send_pending_block(message, task_id)
-                try:
-                    bot.delete_message(message.chat.id, message.message_id)
-                except Exception:
-                    logging.exception("PENDING LIMIT ORIGINAL VIDEO DELETE FAILED")
-                try:
-                    bot.delete_message(message.chat.id, ack_message.message_id)
-                except Exception:
-                    logging.exception("PENDING LIMIT ACK DELETE FAILED")
-        except Exception:
-            logging.exception("PENDING ORDER LIMIT CHECK FAILED")
         bot.answer_callback_query(call.id, "An karɓi bidiyon. Mun fara bincike.")
         try:
             bot.edit_message_reply_markup(
@@ -5090,6 +5085,52 @@ def group_clip_find_movie_group_keys(original_title, release_year):
         conn.close()
 
 
+def group_clip_find_movie_group_keys_latest(original_title, release_year):
+    """
+    Image-only original-title lookup.
+    If the same exact original title/year was registered under multiple group_keys,
+    use the newest movies_name row (highest id), as requested.
+    Fuzzy matches are not used to choose between separate groups.
+    """
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT id, group_key, original_title, release_year
+            FROM movies_name
+            WHERE release_year=%s
+            ORDER BY id DESC
+        """, (int(release_year),))
+        rows = cur.fetchall() or []
+        exact = [
+            row for row in rows
+            if group_clip_normalize_words(row.get("original_title")) ==
+               group_clip_normalize_words(original_title)
+        ]
+        if not exact:
+            target = group_clip_title_match_key(original_title)
+            exact = [
+                row for row in rows
+                if group_clip_title_match_key(row.get("original_title")) == target
+            ]
+        if not exact:
+            return []
+        newest = exact[0]
+        if not newest.get("group_key"):
+            return []
+        return [{
+            "group_key": newest["group_key"],
+            "original_title": newest.get("original_title"),
+            "release_year": newest.get("release_year"),
+            "match_method": "latest_exact"
+        }]
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
 # ============================================================
 # 12. ITEMS SEARCH — MOVIE DB (get_conn)
 # ============================================================
@@ -5168,17 +5209,15 @@ def group_clip_select_movie_group(group_rows, item_rows):
 # ============================================================
 def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_year):
     """
-    Create/reuse an AI movie order only for the exact task that produced it.
-    An unpaid order from another task must NEVER be reused, even when the
-    same user requests the same movie group again.
+    Reuse one unpaid AI order per customer and movie group_key, even when
+    the next request has a different task_id. A paid order is never reused.
     """
     if not task_id:
         raise ValueError("AI task_id babu — ba za a iya kirkirar order ba.")
 
     user_id = int(user_id)
     task_id = str(task_id)
-
-    selected_items = sorted(selected_movie["items"],key=lambda x:int(x["id"]))
+    selected_items = sorted(selected_movie["items"], key=lambda x: int(x["id"]))
     if not selected_items:
         raise ValueError("Selected movie group has no file_id.")
 
@@ -5190,121 +5229,158 @@ def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_
     group_key = str(selected_movie["group_key"])
     conn = get_all_chat_db_conn()
     cur = None
-
     try:
         cur = conn.cursor()
 
-        # Lock and validate the source task first. This also serializes
-        # concurrent order creation attempts for the same task.
+        # Confirm this task belongs to the requesting customer.
         cur.execute("""
-            SELECT user_id
-            FROM tasks
-            WHERE task_id=%s
-            FOR UPDATE
-        """,(task_id,))
+            SELECT user_id FROM tasks WHERE task_id=%s FOR UPDATE
+        """, (task_id,))
         task_row = cur.fetchone()
-
         if not task_row:
             raise ValueError("Ba a samu task_id a tasks ba; an hana kirkirar order.")
-
         if task_row[0] is None or int(task_row[0]) != user_id:
             raise ValueError("Task din ba na wannan user_id ba ne; an hana kirkirar order.")
 
-        # Reuse is allowed ONLY when the existing order belongs to this
-        # exact task, this user, and this same movie group.
+        # Serialize requests for the same user + movie, including different tasks.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            (f"ai-order:{user_id}:{group_key}",)
+        )
+
+        # IMPORTANT: Search by user + group_key, NOT task_id.
         cur.execute("""
-            SELECT id,amount,paid,group_key
+            SELECT id,amount,paid,group_key,task_id
             FROM bot_order
-            WHERE task_id=%s AND user_id=%s
+            WHERE user_id=%s AND group_key=%s AND paid=0 AND type='AI order'
             ORDER BY created_at DESC
+            LIMIT 1
             FOR UPDATE
-        """,(task_id,user_id))
-        task_orders = cur.fetchall()
+        """, (user_id, group_key))
+        existing = cur.fetchone()
 
-        if len(task_orders) > 1:
-            raise RuntimeError(
-                "An samu orders fiye da daya da ke da task_id guda; "
-                "an dakatar domin kauce wa hada order ba daidai ba."
-            )
-
-        if task_orders:
-            existing = task_orders[0]
+        if existing:
             order_id = str(existing[0])
-            old_amount = int(existing[1] or 0)
-            already_paid = int(existing[2] or 0)
-            old_group_key = str(existing[3] or "")
-
-            if old_group_key != group_key:
-                raise ValueError(
-                    "Wannan task_id yana da order na wani fim daban; "
-                    "ba za a hada shi da sabon fim din ba."
-                )
-
-            if already_paid:
-                raise ValueError(
-                    "An riga an biya order din wannan task; "
-                    "ba za a sake kirkirar wani order ba."
-                )
-
+            old_amount = int(existing[1] or total)
+            # Attach the existing order to the newly completed task without
+            # changing bot_order.task_id (delivery/recovery still has its origin).
             cur.execute("""
                 UPDATE tasks
                 SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
                     updated_at=NOW()
                 WHERE task_id=%s AND user_id=%s
-            """,(json.dumps({
-                "movie_order_created":True,
-                "bot_order_id":order_id,
-                "selected_group_key":group_key,
-                "selected_movie_title":movie_title,
-                "selected_movie_year":int(movie_year)
-            }),task_id,user_id))
-
+            """, (json.dumps({
+                "movie_order_created": True,
+                "bot_order_id": order_id,
+                "selected_group_key": group_key,
+                "selected_movie_title": movie_title,
+                "selected_movie_year": int(movie_year),
+                "reused_pending_order": True
+            }), task_id, user_id))
             if cur.rowcount != 1:
-                raise RuntimeError("An kasa tabbatar da task din da order yake ciki.")
-
+                raise RuntimeError("An kasa danganta tsohon order da sabon task.")
             conn.commit()
-            return order_id,old_amount,selected_items
+            return order_id, old_amount, selected_items
 
-        # No order exists for this exact task: create a fresh one.
-        # Orders belonging to other tasks are intentionally ignored.
+        # No unpaid order for this exact movie/customer: create a new one.
         order_id = str(uuid.uuid4())
-
         cur.execute("""
             INSERT INTO bot_order (id,user_id,movie_id,item_id,amount,paid,pay_ref,type,
                 task_id,group_key,selected_movie_title,selected_movie_year)
             VALUES (%s,%s,NULL,%s,%s,0,NULL,'AI order',%s,%s,%s,%s)
-        """,(order_id,user_id,int(first_item["id"]),total,task_id,group_key,
-             movie_title,int(movie_year)))
+        """, (order_id,user_id,int(first_item["id"]),total,task_id,group_key,
+              movie_title,int(movie_year)))
 
         for item in selected_items:
             cur.execute("""
                 INSERT INTO bot_order_items(order_id,item_id,file_id,price)
                 VALUES(%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING
-            """,(order_id,int(item["id"]),item["file_id"],int(item.get("price") or total)))
+            """, (order_id,int(item["id"]),item["file_id"],int(item.get("price") or total)))
 
         cur.execute("""
             UPDATE tasks
             SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
                 updated_at=NOW()
             WHERE task_id=%s AND user_id=%s
-        """,(json.dumps({
-            "movie_order_created":True,
-            "bot_order_id":order_id,
-            "selected_group_key":group_key,
-            "selected_movie_title":movie_title,
-            "selected_movie_year":int(movie_year)
-        }),task_id,user_id))
-
+        """, (json.dumps({
+            "movie_order_created": True,
+            "bot_order_id": order_id,
+            "selected_group_key": group_key,
+            "selected_movie_title": movie_title,
+            "selected_movie_year": int(movie_year),
+            "reused_pending_order": False
+        }), task_id, user_id))
         if cur.rowcount != 1:
             raise RuntimeError("An kasa tabbatar da task din da aka kirkiri order dinsa.")
 
         conn.commit()
         return order_id,total,selected_items
-
     except Exception:
         conn.rollback()
-        logging.exception("AI BOT ORDER CREATION FAILED")
+        logging.exception("AI BOT ORDER CREATION/REUSE FAILED")
         raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def group_clip_delete_previous_order_message(order_id, user_id):
+    """Delete every previously recorded payment/order DM for this order."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    message_ids = set()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT payload
+            FROM tasks
+            WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+               OR payload->>'bot_order_id'=%s
+        """, (str(order_id), str(order_id)))
+        for row in cur.fetchall() or []:
+            payload = group_clip_json_dict(row.get("payload"))
+            chat_id = int(payload.get("order_message_chat_id") or user_id)
+            message_id = payload.get("order_message_id")
+            if message_id and chat_id == int(user_id):
+                message_ids.add(int(message_id))
+    except Exception:
+        logging.exception("PREVIOUS ORDER MESSAGE LOOKUP FAILED order=%s", order_id)
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    for message_id in message_ids:
+        try:
+            bot.delete_message(int(user_id), message_id)
+        except Exception:
+            logging.info("Old order DM already absent or cannot be deleted: order=%s message=%s",
+                         order_id, message_id)
+
+
+def group_clip_save_order_message(order_id, user_id, sent):
+    """Persist the latest payment DM against every task referring to this order."""
+    if not sent:
+        return
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+               OR payload->>'bot_order_id'=%s
+        """, (json.dumps({
+            "order_message_chat_id": int(user_id),
+            "order_message_id": int(sent.message_id)
+        }), str(order_id), str(order_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("LATEST ORDER DM MESSAGE SAVE FAILED order=%s", order_id)
     finally:
         if cur:
             cur.close()
@@ -5402,6 +5478,7 @@ def group_clip_payment_caption(amount, company_label):
 
 def group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_year,payment_url,
                                     payload=None,selected_items=None):
+    group_clip_delete_previous_order_message(order_id, user_id)
     keyboard = types.InlineKeyboardMarkup()
     keyboard.add(types.InlineKeyboardButton("💳 Pay ₦%s" % f"{int(amount):,}",url=payment_url,style="primary"))
     keyboard.add(types.InlineKeyboardButton("👛 Pay with Wallet",callback_data=f"walletpay:{order_id}",style="success"))
@@ -5413,6 +5490,7 @@ def group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_ye
                                 parse_mode="HTML",reply_markup=keyboard)
     else:
         sent = bot.send_message(int(user_id),caption,parse_mode="HTML",reply_markup=keyboard)
+    group_clip_save_order_message(order_id, user_id, sent)
     return sent
 
 
@@ -5426,6 +5504,26 @@ def group_clip_pending_count(user_id):
     finally:
         if cur: cur.close()
         conn.close()
+
+
+def group_clip_send_pending_limit_notice(message):
+    """Stop a new submission before creating a task when 10 unpaid AI orders exist."""
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton(
+        "View Orders", callback_data="ai_view_orders", style="success"
+    ))
+    caption = (
+        "<b>BAZA'A SAKE KARBAR VIDEO KO HOTO DAGA GAREKA</b>\\n"
+        "<b>HAR SAI KA KAMMALA BIYAN PENDING ORDERS DINKA</b>"
+    )
+    return bot.copy_message(
+        chat_id=int(message.from_user.id),
+        from_chat_id=int(message.chat.id),
+        message_id=int(message.message_id),
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard
+    )
 
 
 def group_clip_send_pending_block(message, task_id):
@@ -5456,6 +5554,18 @@ def group_clip_send_pending_block(message, task_id):
 def group_clip_view_pending_orders(call):
     user_id = int(call.from_user.id)
     try:
+        loading_keyboard = types.InlineKeyboardMarkup()
+        loading_keyboard.add(types.InlineKeyboardButton(
+            "⏳ Ana loda orders...", callback_data="ai_view_orders", style="primary"
+        ))
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=loading_keyboard
+            )
+        except Exception:
+            logging.exception("VIEW ORDERS LOADING BUTTON UPDATE FAILED")
         bot.answer_callback_query(call.id,"Ana loda pending orders ɗinka...")
         conn = get_all_chat_db_conn()
         cur = None
@@ -5644,6 +5754,10 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     user_id = int(payload["user_id"])
     group_clip_debug("An samu COMPLETE daga AI — an fara karanta sakamakon", task_id,
                      {"user_id": user_id, "result_json": result_json})
+
+    if str(payload.get("source") or "") == "telegram_private_photo" or str(payload.get("media_type") or "").lower() == "image":
+        photo_system_process_completed_task(task_id, payload, result_json)
+        return
 
     movie_title,movie_year = group_clip_extract_ai_movie(result_json)
     group_clip_debug("An samu amsa daga AI", task_id,
@@ -7313,6 +7427,8 @@ def ai_order_send_payment_notification(
 
         return False
 
+#END
+
 
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
@@ -8068,6 +8184,82 @@ def group_clip_ai_review_find_items_by_title(movie_title):
     }, "matched"
 
 
+def group_clip_find_items_by_title_and_company(movie_title, company):
+    """
+    Require BOTH the AI movie title and the dubbing company to appear in items.title.
+    Company may appear in parentheses, at the end, or elsewhere in the title.
+    More than one matching group_key is ambiguous and must go to Movie Checker.
+    """
+    title_key = group_clip_title_match_key(movie_title)
+    company_key = group_clip_normalize_words(company)
+    # AI may return the full spelling while items stores the established short form.
+    company_aliases = {
+        "yusuf zamani": "ysf zamani",
+        "yusuf zaman": "ysf zamani"
+    }
+    company_key = company_aliases.get(company_key, company_key)
+    if not title_key or not company_key:
+        return None, "not_found"
+
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Broad SQL candidate retrieval; exact normalized checks happen in Python.
+        cur.execute("""
+            SELECT id,title,price,file_id,group_key
+            FROM items
+            WHERE title ILIKE %s
+            ORDER BY id ASC
+            LIMIT 500
+        """, (f"%{str(movie_title).strip()}%",))
+        candidates = cur.fetchall() or []
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    matched = []
+    for item in candidates:
+        item_title = str(item.get("title") or "")
+        item_key = group_clip_title_match_key(item_title)
+        item_words = group_clip_normalize_words(item_title)
+        title_ok = bool(item_key and (
+            item_key == title_key
+            or title_key in item_key
+            or set(title_key.split()).issubset(set(item_key.split()))
+        ))
+        company_ok = bool(
+            company_key
+            and (" " + company_key + " ") in (" " + item_words + " ")
+        )
+        if title_ok and company_ok and item.get("group_key"):
+            matched.append(item)
+
+    group_keys = {str(item["group_key"]) for item in matched}
+    if not matched or not group_keys:
+        return None, "not_found"
+    if len(group_keys) > 1:
+        return None, "ambiguous"
+
+    selected_key = next(iter(group_keys))
+    selected_items = group_clip_fetch_items_for_group_keys([selected_key])
+    selected_items = sorted(
+        [item for item in selected_items if item.get("file_id")],
+        key=lambda item: int(item["id"])
+    )
+    if not selected_items:
+        return None, "no_files"
+    price = int(selected_items[0].get("price") or 0)
+    if price <= 0:
+        return None, "invalid_price"
+    return {
+        "group_key": selected_key,
+        "items": selected_items,
+        "price": price
+    }, "matched"
+
+
 def group_clip_ai_review_create_order(
     task_id,
     payload,
@@ -8732,7 +8924,226 @@ def photo_system_admin_keyboard(task_id):
         types.InlineKeyboardButton("Bai fito ba", callback_data=f"photo_unreleased:{task_id}"),
         types.InlineKeyboardButton("Leave🙂", callback_data=f"photo_leave:{task_id}")
     )
+    kb.add(
+        types.InlineKeyboardButton(
+            "No Imfor", callback_data=f"photo_noimfor:{task_id}", style="danger"
+        )
+    )
     return kb
+
+
+def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title=None,
+                                           movie_year=None, company=None):
+    """Send the original customer photo to the existing four-choice Movie Checker flow."""
+    user_id = int(payload["user_id"])
+    photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+    if not photo_id:
+        raise ValueError("Photo task bai da photo_file_id.")
+
+    details = [
+        "<b>🔎 AI PHOTO — ADMIN REVIEW REQUIRED</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"<b>User ID:</b> <code>{user_id}</code>",
+        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>",
+    ]
+    if movie_title:
+        details.append(f"<b>AI title:</b> {group_clip_safe(movie_title)}")
+    if movie_year:
+        details.append(f"<b>Year:</b> {int(movie_year)}")
+    if company:
+        details.append(f"<b>Company:</b> {group_clip_safe(company)}")
+    details.extend([
+        f"<b>Reason:</b> {group_clip_safe(reason)}",
+        "<b>Status:</b> ⚠️ NEEDS HUMAN REVIEW",
+        "<i>Admin: yi amfani da buttons ɗin da ke ƙasa kamar yadda aka saba.</i>"
+    ])
+    sent = bot.send_photo(
+        chat_id=MOVIE_CHECKER,
+        photo=photo_id,
+        caption="\\n".join(details)[:1024],
+        parse_mode="HTML",
+        reply_markup=photo_system_admin_keyboard(task_id)
+    )
+
+    ack = photo_system_send_user_photo(
+        payload,
+        "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\\n\\n"
+        "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+    )
+    photo_system_update_task(task_id, {
+        "checker_chat_id": int(MOVIE_CHECKER),
+        "checker_message_id": int(sent.message_id),
+        "photo_admin_done": False,
+        "photo_admin_touched": False,
+        "photo_forwarded_to_clip": False,
+        "photo_ai_review_required": True,
+        "photo_ai_review_reason": str(reason),
+        "photo_ai_match_type": str(payload.get("image_match_type") or ""),
+        "photo_ai_title": movie_title,
+        "photo_ai_year": movie_year,
+        "photo_ai_company": company,
+        "not_found_ack_message_id": int(ack.message_id)
+    }, status="check")
+    return sent
+
+
+def photo_system_process_completed_task(task_id, payload, result_json):
+    """Route Bot2 image results to strict catalogue matching or the existing checker."""
+    payload = group_clip_json_dict(payload)
+    result_json = group_clip_json_dict(result_json)
+    user_id = int(payload.get("user_id") or 0)
+    if not user_id:
+        raise ValueError("Photo AI task ba shi da user_id.")
+
+    match_type = str(
+        result_json.get("image_match_type")
+        or result_json.get("match_type")
+        or ""
+    ).strip().casefold()
+    payload["image_match_type"] = match_type
+    result_type = str(result_json.get("result_type") or "").strip().casefold()
+    if match_type == "payment_proof" or result_type == "payment_proof":
+        photo_system_update_task(
+            task_id,
+            {"bot1_delivered": True, "photo_ignored_payment_proof": True},
+            status="completed"
+        )
+        return
+    raw_title = (
+        result_json.get("movie_title")
+        or result_json.get("movie_name")
+        or result_json.get("title")
+        or result_json.get("film_title")
+        or ""
+    )
+    movie_title = str(raw_title).strip()
+    company = str(
+        result_json.get("dubbing_company")
+        or result_json.get("company")
+        or result_json.get("production_company")
+        or group_clip_detect_company(movie_title)
+        or ""
+    ).strip()
+    if company:
+        movie_title = re.sub(
+            r"\s*[\(\[\{]\s*" + re.escape(company) + r"\s*[\)\]\}]",
+            " ",
+            movie_title,
+            flags=re.IGNORECASE
+        )
+        movie_title = re.sub(r"\s+", " ", movie_title).strip()
+    year_value = (
+        result_json.get("movie_year")
+        or result_json.get("year")
+        or result_json.get("release_year")
+    )
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", str(year_value or ""))
+    if not year_match:
+        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", movie_title)
+    movie_year = int(year_match.group(1)) if year_match else None
+    if year_match:
+        movie_title = re.sub(
+            r"\s*[-(]?\b" + year_match.group(1) + r"\b[)]?\s*$",
+            "",
+            movie_title
+        ).strip()
+
+    # Bot2's explicit unrecognized-image response must never create an order.
+    unrecognized = (
+        not movie_title
+        or movie_title.casefold() in {"ba a gane ba", "not identified", "unknown", "none"}
+        or result_type in {"not_identified", "unrecognized", "unknown"}
+    )
+    if unrecognized:
+        photo_system_send_ai_review_to_checker(
+            task_id, payload, "AI bai gane hoton ba"
+        )
+        return
+
+    if match_type == "localized_company_title" or (company and not movie_year):
+        if not company:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "AI ya dawo da title amma babu tabbataccen company",
+                movie_title=movie_title
+            )
+            return
+        selected, reason = group_clip_find_items_by_title_and_company(
+            movie_title, company
+        )
+        if reason != "matched":
+            photo_system_send_ai_review_to_checker(
+                task_id, payload,
+                "Localized title/company bai bada match guda daya ba: " + reason,
+                movie_title=movie_title, company=company
+            )
+            return
+        movie_year = 0
+
+    elif match_type == "original_movie_title" or movie_year:
+        if not movie_year:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "Asalin sunan fim bai zo da shekara ba",
+                movie_title=movie_title
+            )
+            return
+        movie_groups = group_clip_find_movie_group_keys_latest(
+            movie_title, movie_year
+        )
+        if not movie_groups:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "Ba a samu exact original title/year a movies_name ba",
+                movie_title=movie_title, movie_year=movie_year
+            )
+            return
+        group_keys = [row["group_key"] for row in movie_groups]
+        item_rows = group_clip_fetch_items_for_group_keys(group_keys)
+        selected, reason = group_clip_select_movie_group(movie_groups, item_rows)
+        if not selected:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "An samu original title amma babu file mai inganci",
+                movie_title=movie_title, movie_year=movie_year
+            )
+            return
+    else:
+        photo_system_send_ai_review_to_checker(
+            task_id, payload, "AI result bai nuna image_match_type mai inganci ba",
+            movie_title=movie_title, company=company or None, movie_year=movie_year
+        )
+        return
+
+    # A unique, verified match: use the same order/payment engine as video tasks.
+    order_id, amount, selected_items = group_clip_create_ai_order(
+        task_id, user_id, selected, movie_title, int(movie_year or 0)
+    )
+    checker_message = group_clip_send_checker_pending(
+        payload, order_id, movie_title, int(movie_year or 0)
+    )
+    payment_url = group_clip_create_payment_link(
+        user_id, order_id, amount, f"{movie_title} ({int(movie_year or 0)})"
+    )
+    payment_message = group_clip_send_payment_to_user(
+        user_id, order_id, amount, movie_title, int(movie_year or 0),
+        payment_url, payload=payload, selected_items=selected_items
+    )
+    group_clip_delete_user_submission(payload)
+    group_clip_update_payload = {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": str(order_id),
+        "checker_message_id": int(checker_message.message_id),
+        "checker_chat_id": int(MOVIE_CHECKER),
+        "order_message_chat_id": int(user_id),
+        "order_message_id": int(payment_message.message_id),
+        "photo_ai_match_type": match_type,
+        "photo_ai_title": movie_title,
+        "photo_ai_company": company or None,
+        "photo_ai_year": int(movie_year or 0)
+    }
+    photo_system_update_task(task_id, group_clip_update_payload, status="completed")
+    logging.info(
+        "PHOTO AI ORDER CREATED task=%s order=%s match_type=%s group=%s",
+        task_id, order_id, match_type, selected.get("group_key")
+    )
 
 
 def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_message):
@@ -8765,6 +9176,7 @@ def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_me
             "file_id_bot1": str(photo_file_id),
             "file_unique_id": str(photo_unique_id or ""),
             "file_type": "photo",
+            "media_type": "image",
             "file_size": 0,
             "caption": message.caption or "",
             "user_id": int(user.id),
@@ -8785,7 +9197,7 @@ def photo_system_create_task(message, photo_file_id, photo_unique_id, waiting_me
 
         cur.execute("""
             INSERT INTO tasks (user_id, task_type, status, priority, payload)
-            VALUES (%s,'movie_identification','check',5,%s::jsonb)
+            VALUES (%s,'movie_identification','pending',5,%s::jsonb)
             RETURNING task_id
         """, (user.id, json.dumps(payload)))
         task_id = str(cur.fetchone()[0])
@@ -8985,6 +9397,14 @@ def photo_system_complete_checker(call, task_id, status_text):
 )
 def photo_system_receive_photo(message):
     user = message.from_user
+    try:
+        if group_clip_pending_count(user.id) >= 10:
+            group_clip_send_pending_limit_notice(message)
+            return
+    except Exception:
+        logging.exception("PHOTO PENDING LIMIT PRE-CHECK FAILED")
+        bot.reply_to(message, "An samu matsala wajen duba pending orders. Ka sake gwadawa anjima.")
+        return
     name = photo_system_user_name(user)
     keyboard = types.InlineKeyboardMarkup()
     keyboard.row(
@@ -9030,18 +9450,9 @@ def photo_system_yes_callback(call):
             message, photo.file_id, photo.file_unique_id, waiting
         )
         payload["task_id"] = task_id
-        checker_caption = photo_system_caption(payload)
-        checker_message = bot.copy_message(
-            chat_id=MOVIE_CHECKER,
-            from_chat_id=user_id,
-            message_id=original_id,
-            caption=checker_caption,
-            parse_mode="HTML",
-            reply_markup=photo_system_admin_keyboard(task_id)
-        )
         photo_system_update_task(task_id, {
-            "checker_chat_id": int(MOVIE_CHECKER),
-            "checker_message_id": int(checker_message.message_id)
+            "media_type": "image",
+            "photo_ai_queued": True
         })
         _PHOTO_CONFIRMATIONS.pop(user_id, None)
         try:
@@ -9052,7 +9463,7 @@ def photo_system_yes_callback(call):
             )
         except Exception:
             logging.exception("PHOTO CONFIRM BUTTON REMOVAL FAILED")
-        bot.answer_callback_query(call.id, "An karɓi hoton. Ana dubawa.")
+        bot.answer_callback_query(call.id, "An karɓi hoton. AI na bincikawa.")
     except Exception:
         logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
         bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
@@ -9150,6 +9561,39 @@ def photo_system_none_callback(call):
         bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
 
 
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_noimfor:")))
+def photo_system_noimfor_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an fara wannan aikin ko ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "<b>Gaskiya Oga wannan hoton daka turo sam bashi da wata makama da zan iya gano wanne fim ne</b>\\n\\n"
+            "<b>Kayi hakuri ka turo min cikakken video dinsa na duba.</b>"
+        )
+        photo_system_update_task(
+            task_id,
+            {"photo_admin_done": True, "photo_admin_outcome": "no_information"},
+            status="completed"
+        )
+        photo_system_complete_checker(call, task_id, "NO INFORMATION")
+        bot.answer_callback_query(call.id, "An aika sakon No Imfor ga customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM NO-IMFOR RESPONSE FAILED")
+        bot.answer_callback_query(
+            call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True
+        )
+
+
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_unreleased:")))
 def photo_system_unreleased_callback(call):
     if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
@@ -9238,7 +9682,9 @@ def photo_system_finish_order(operator_id, session, movie_title, amount, source,
     ]
     company = group_clip_company_label(movie_title, company_items)
     caption = group_clip_payment_caption(amount, company)
+    group_clip_delete_previous_order_message(order_id, int(payload["user_id"]))
     sent = photo_system_send_user_photo(payload, caption, reply_markup=keyboard)
+    group_clip_save_order_message(order_id, int(payload["user_id"]), sent)
 
     photo_system_update_task(task_id, {
         "bot1_delivered": True,
@@ -9328,7 +9774,11 @@ def photo_system_admin_receive_text(message):
         return
 
     if session.get("stage") == "awaiting_title":
-        selected, reason = group_clip_ai_review_find_items_by_title(value)
+        if str(session.get("payload", {}).get("photo_ai_match_type") or "").casefold() == "localized_company_title":
+            required_company = str(session.get("payload", {}).get("photo_ai_company") or "").strip()
+            selected, reason = group_clip_find_items_by_title_and_company(value, required_company)
+        else:
+            selected, reason = group_clip_ai_review_find_items_by_title(value)
         if selected and reason == "matched":
             try:
                 photo_system_finish_order(
@@ -9506,6 +9956,12 @@ photo_system_start_timeout_worker()
 # END PHOTO RECEIVER SYSTEM
 # PRIVATE DM ONLY
 # ============================================================
+
+#END
+
+
+
+
 
 
 
@@ -14086,7 +14542,7 @@ f"""💰 You received money from your friend
 👤 Sender: {sender_name}
 🆔 User ID: {uid}
 
-💵 Amount: ₦{amount}
+?? Amount: ₦{amount}
 
 ⏰ Time: {now}"""
         )
