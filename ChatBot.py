@@ -4667,7 +4667,7 @@ def group_clip_debug(*args, **kwargs):
 
 
 AI_MOVIE_COMPANY_PRIORITY = (
-    "Algaita", "Sultan", "Mega", "Fikira", "Gwani",
+    "Sultan", "Algaita", "Mega", "Fikira", "Gwani",
     "Ysf zamani", "C man", "D love", "Alhussain", "Badawa", "Pk studio",
 )
 
@@ -5375,56 +5375,87 @@ def group_clip_extract_ai_movie(result):
     if not match:
         raise ValueError("AI result bai ƙunshi shekarar fim ba.")
     release_year = int(match.group(1))
-    clean_title = re.sub(r"\s*\(?\b(19\d{2}|20\d{2})\b\)?\s*$", "", title).strip() or title
+    clean_title = re.sub(r"\s*[-(]?\b(19\d{2}|20\d{2})\b[)]?\s*$", "", title).strip() or title
+    # Company is metadata wherever it appears; the year remains a separate exact key.
+    try:
+        clean_title, _company = group_clip_strip_company_from_title(clean_title)
+    except Exception:
+        pass
     return clean_title, release_year
 
 
 # ============================================================
 # 11. ORIGINAL MOVIE NAME SEARCH — ALL CHAT DB
 # ============================================================
+def group_clip_original_title_alias_keys(value):
+    """Return the main title and parenthesized aliases without weakening year checks."""
+    raw = str(value or "")
+    values = [raw]
+    values.extend(re.findall(r"\(([^()]*)\)|\[([^\]]*)\]|\{([^}]*)\}", raw))
+    flattened = []
+    for item in values:
+        if isinstance(item, tuple):
+            flattened.extend(x for x in item if x)
+        else:
+            flattened.append(item)
+    keys = set()
+    for item in flattened:
+        # The year is validated separately by the exact SQL release_year filter.
+        item = re.sub(r"\b(?:19|20)\d{2}\b", " ", str(item))
+        key = group_clip_title_match_key(item)
+        if key:
+            keys.add(key)
+    # Also compare the complete string after removing brackets; this handles
+    # entries such as RAM (Rapid Action Mission) 2022.
+    stripped = re.sub(r"\([^)]*\)|\[[^]]*\]|\{[^}]*\}", " ", raw)
+    stripped = re.sub(r"\b(?:19|20)\d{2}\b", " ", stripped)
+    key = group_clip_title_match_key(stripped)
+    if key:
+        keys.add(key)
+    return keys
+
+
 def group_clip_find_movie_group_keys(original_title, release_year):
+    """Find every matching original-title group key; release year is always exact."""
     conn = get_all_chat_db_conn()
     cur = None
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            SELECT group_key, original_title, release_year
+            SELECT id,group_key,original_title,release_year
             FROM movies_name
             WHERE release_year=%s
             ORDER BY id ASC
         """, (int(release_year),))
-        year_rows = cur.fetchall()
-        target_key = group_clip_title_match_key(original_title)
-        exact_rows = [
-            r for r in year_rows
-            if group_clip_normalize_words(r.get("original_title")) ==
-               group_clip_normalize_words(original_title)
-        ]
-        normalized_rows = [
-            r for r in year_rows
-            if group_clip_title_match_key(r.get("original_title")) == target_key
-        ]
-        matched_rows = exact_rows or normalized_rows
-        method = "exact" if exact_rows else ("normalized_alias" if normalized_rows else None)
-        if not matched_rows:
+        year_rows = cur.fetchall() or []
+        target_keys = group_clip_original_title_alias_keys(original_title)
+        matched_rows = []
+        method = None
+        for row in year_rows:
+            aliases = group_clip_original_title_alias_keys(row.get("original_title"))
+            if target_keys & aliases:
+                matched_rows.append(row)
+        if matched_rows:
+            method = "exact_or_parenthetical_alias"
+        else:
             scored = []
             for row in year_rows:
-                score = group_clip_title_similarity(original_title, row.get("original_title"))
-                if score >= 0.76:
+                aliases = group_clip_original_title_alias_keys(row.get("original_title"))
+                score = max((group_clip_title_similarity(k, a) for k in target_keys for a in aliases), default=0)
+                # Fuzzy is deliberately conservative and still only among exact-year rows.
+                if score >= 0.88:
                     scored.append((score, row))
             if scored:
                 best = max(score for score, _ in scored)
-                matched_rows = [row for score, row in scored if score >= best - 0.025]
-                method = f"fuzzy_{best:.3f}"
+                matched_rows = [row for score, row in scored if score >= best - 0.01]
+                method = f"strict_year_fuzzy_{best:.3f}"
         output, seen = [], set()
         for row in matched_rows:
             key = row.get("group_key")
             if key and key not in seen:
                 seen.add(key)
-                output.append({
-                    "group_key": key, "original_title": row.get("original_title"),
-                    "release_year": row.get("release_year"), "match_method": method,
-                })
+                output.append({"group_key": key, "original_title": row.get("original_title"),
+                               "release_year": row.get("release_year"), "match_method": method})
         return output
     finally:
         if cur: cur.close()
@@ -5432,49 +5463,8 @@ def group_clip_find_movie_group_keys(original_title, release_year):
 
 
 def group_clip_find_movie_group_keys_latest(original_title, release_year):
-    """
-    Image-only original-title lookup.
-    If the same exact original title/year was registered under multiple group_keys,
-    use the newest movies_name row (highest id), as requested.
-    Fuzzy matches are not used to choose between separate groups.
-    """
-    conn = get_all_chat_db_conn()
-    cur = None
-    try:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("""
-            SELECT id, group_key, original_title, release_year
-            FROM movies_name
-            WHERE release_year=%s
-            ORDER BY id DESC
-        """, (int(release_year),))
-        rows = cur.fetchall() or []
-        exact = [
-            row for row in rows
-            if group_clip_normalize_words(row.get("original_title")) ==
-               group_clip_normalize_words(original_title)
-        ]
-        if not exact:
-            target = group_clip_title_match_key(original_title)
-            exact = [
-                row for row in rows
-                if group_clip_title_match_key(row.get("original_title")) == target
-            ]
-        if not exact:
-            return []
-        newest = exact[0]
-        if not newest.get("group_key"):
-            return []
-        return [{
-            "group_key": newest["group_key"],
-            "original_title": newest.get("original_title"),
-            "release_year": newest.get("release_year"),
-            "match_method": "latest_exact"
-        }]
-    finally:
-        if cur:
-            cur.close()
-        conn.close()
+    """Compatibility wrapper: return ALL matching group keys, not only one latest row."""
+    return group_clip_find_movie_group_keys(original_title, release_year)
 
 
 # ============================================================
@@ -5488,10 +5478,22 @@ def group_clip_fetch_items_for_group_keys(group_keys):
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            SELECT id,title,price,file_id,group_key FROM items
-            WHERE group_key = ANY(%s) ORDER BY id ASC
+            SELECT id,title,price,file_id,group_key,
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM information_schema.columns
+                       WHERE table_name='items' AND column_name='file_name'
+                   ) THEN NULL ELSE NULL END AS file_name
+            FROM items WHERE group_key = ANY(%s) ORDER BY id ASC
         """, (list(group_keys),))
-        return cur.fetchall()
+        rows = cur.fetchall() or []
+        # Read file_name only when the existing catalogue has that column.
+        cur.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                     WHERE table_name='items' AND column_name='file_name')""")
+        if cur.fetchone()[0]:
+            cur.execute("SELECT id,file_name FROM items WHERE group_key=ANY(%s)", (list(group_keys),))
+            names = {int(r['id']): r.get('file_name') for r in cur.fetchall()}
+            for row in rows: row['file_name'] = names.get(int(row['id']))
+        return rows
     finally:
         if cur: cur.close()
         conn.close()
@@ -5501,33 +5503,50 @@ def group_clip_fetch_items_for_group_keys(group_keys):
 # 13. COMPANY DETECTION + PRIORITY
 # ============================================================
 def group_clip_detect_company(title):
-    """Detect known priority companies first; otherwise detect an unknown company label."""
+    """Find configured dubbing company anywhere in a title, including before/after year."""
     text = str(title or "")
-    parenthetical = re.findall(r"\(([^()]*)\)", text)
-    sections = parenthetical + [text]
+    normalized = " " + group_clip_normalize_words(text) + " "
     for company in AI_MOVIE_COMPANY_PRIORITY:
-        token = group_clip_normalize_words(company)
-        if token and any(token in group_clip_normalize_words(section) for section in sections):
+        token = " " + group_clip_normalize_words(company) + " "
+        if token.strip() and token in normalized:
             return company
-    # An unlisted company in parentheses is still a company; keep its supplied spelling.
-    for section in parenthetical:
-        candidate = re.sub(r"[^A-Za-z0-9 &'_-]", " ", section).strip(" -_'")
-        if candidate and len(candidate) <= 45:
-            return candidate
+    for section in re.findall(r"\(([^()]*)\)|\[([^\]]*)\]|\{([^}]*)\}", text):
+        for candidate in section:
+            candidate = re.sub(r"[^A-Za-z0-9 &'_-]", " ", candidate).strip(" -_'")
+            if candidate and len(candidate) <= 45:
+                return candidate
     return None
+
+
+def group_clip_strip_company_from_title(title):
+    """Remove only recognized company metadata; retain release years and movie tokens."""
+    text = str(title or "")
+    company = group_clip_detect_company(text)
+    if not company:
+        return re.sub(r"\s+", " ", text).strip(), None
+    # Remove parenthesized/bracketed company labels.
+    text = re.sub(r"[\(\[\{]\s*" + re.escape(company) + r"\s*[\)\]\}]", " ", text, flags=re.I)
+    # Remove standalone company token anywhere, never numeric year tokens.
+    text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(company) + r"(?![A-Za-z0-9])", " ", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text, company
+
 
 
 def group_clip_select_movie_group(group_rows, item_rows):
     by_group = {}
+    movie_by_group = {str(x.get("group_key")): x for x in group_rows if x.get("group_key")}
     for item in item_rows:
         if item.get("group_key"):
-            by_group.setdefault(item["group_key"], []).append(item)
+            by_group.setdefault(str(item["group_key"]), []).append(item)
     candidates = []
-    for movie in group_rows:
-        key = movie["group_key"]
+    for key, movie in movie_by_group.items():
         usable = [x for x in by_group.get(key, []) if x.get("file_id")]
         if usable:
             company_matches = [group_clip_detect_company(x.get("title") or "") for x in usable]
+            movie_company = group_clip_detect_company(movie.get("original_title") or "")
+            if movie_company:
+                company_matches.append(movie_company)
             company_matches = [x for x in company_matches if x]
             company = None
             if company_matches:
@@ -5537,17 +5556,27 @@ def group_clip_select_movie_group(group_rows, item_rows):
                 else:
                     company = company_matches[0]
             candidates.append({"group_key":key,"items":sorted(usable,key=lambda x:int(x["id"])),
-                               "first_item_id":min(int(x["id"]) for x in usable),"company":company})
+                               "first_item_id":min(int(x["id"]) for x in usable),
+                               "latest_item_id":max(int(x["id"]) for x in usable),"company":company})
     if not candidates:
         return None, "no_files"
     known_rank = {name.casefold(): i for i, name in enumerate(AI_MOVIE_COMPANY_PRIORITY)}
     ranked = [x for x in candidates if x["company"] and x["company"].casefold() in known_rank]
     if ranked:
-        return min(ranked,key=lambda x:(known_rank[x["company"].casefold()],x["first_item_id"])), "company_priority"
-    unknown = [x for x in candidates if x["company"]]
-    if unknown:
-        return min(unknown,key=lambda x:x["first_item_id"]), "new_company"
-    return min(candidates,key=lambda x:x["first_item_id"]), "earliest_inserted"
+        chosen = min(ranked,key=lambda x:(known_rank[x["company"].casefold()],-x["latest_item_id"]))
+        reason = "company_priority"
+    else:
+        unknown = [x for x in candidates if x["company"]]
+        if unknown:
+            chosen = max(unknown,key=lambda x:x["latest_item_id"])
+            reason = "new_company"
+        else:
+            chosen = max(candidates,key=lambda x:x["latest_item_id"])
+            reason = "latest_inserted"
+    for item in chosen["items"]:
+        item["_company"] = chosen.get("company")
+    return chosen, reason
+
 
 
 # ============================================================
@@ -5637,11 +5666,15 @@ def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_
         """, (order_id,user_id,int(first_item["id"]),total,task_id,group_key,
               movie_title,int(movie_year)))
 
+        # Additive columns let each order row retain its group and original filename.
+        cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+        cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
         for item in selected_items:
             cur.execute("""
-                INSERT INTO bot_order_items(order_id,item_id,file_id,price)
-                VALUES(%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING
-            """, (order_id,int(item["id"]),item["file_id"],int(item.get("price") or total)))
+                INSERT INTO bot_order_items(order_id,item_id,file_id,price,file_name,group_key)
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING
+            """, (order_id,int(item["id"]),item["file_id"],int(item.get("price") or total),
+                  item.get("file_name"),group_key))
 
         cur.execute("""
             UPDATE tasks
@@ -5901,7 +5934,10 @@ def group_clip_send_checker_pending(payload,order_id,movie_title,movie_year):
 # 17. SEND PAYMENT LINK TO CUSTOMER
 # ============================================================
 def group_clip_company_label(movie_title, selected_items):
-    names = [group_clip_detect_company(x.get("title") or "") for x in selected_items]
+    names = [x.get("_company") or group_clip_detect_company(x.get("title") or "") for x in selected_items]
+    title_company = group_clip_detect_company(movie_title)
+    if title_company:
+        names.append(title_company)
     names = [x for x in names if x]
     if names:
         known = [x for x in names if x.casefold() in {v.casefold() for v in AI_MOVIE_COMPANY_PRIORITY}]
@@ -6873,6 +6909,8 @@ def group_clip_change_movie_callback(call):
                 "file_id": None,
                 "file_name": None,
                 "file_type": None,
+                "files": [],
+                "stage": "awaiting_title",
                 "upload_message_id": None,
                 "checker_message_id": checker_message_id,
             }
@@ -6885,9 +6923,9 @@ def group_clip_change_movie_callback(call):
         bot.send_message(
             MOVIE_CHECKER,
             "🎬 <b>CHANGE MOVIE SESSION</b>\n\n"
-            "Bani sabon fim din da za a musanya wa wannan user.\n\n"
-            "📁 Ka turo File ko Video a cikin wannan group din.\n"
-            "Sai ka danna <b>Done</b> idan ka gama.\n"
+            "Da farko ka turo sunan fim tare da shekararsa.\n"
+            "Idan an samu fim guda tabbatacce, za a sauya group_key.\n"
+            "Idan an samu rudani ko ba a samu ba, sai ka turo File/Video da yawa, sannan Done.\n\n"
             "Idan ka yi kuskure, danna <b>Cancel</b>.\n\n"
             f"🆔 Order: <code>{group_clip_safe(order_id)}</code>\n"
             f"👤 Mai aiki: {group_clip_safe(group_clip_user_name(call.from_user))}",
@@ -6907,6 +6945,74 @@ def group_clip_change_movie_callback(call):
             )
         except Exception:
             pass
+
+
+# ------------------------------------------------------------
+# CHANGE MOVIE TITLE LOOKUP — REUSE MOVIES_NAME / ITEMS MATCHER
+# ------------------------------------------------------------
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: bool(message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _CHANGE_MOVIE_SESSIONS)
+)
+def group_clip_change_movie_receive_title(message):
+    operator_id = int(message.from_user.id)
+    value = (message.text or "").strip()
+    with _CHANGE_MOVIE_LOCK:
+        session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+        if not session or session.get("stage") != "awaiting_title":
+            return
+        order_id = str(session.get("order_id"))
+    try:
+        selected, reason = group_clip_ai_review_find_items_by_title(value)
+    except Exception:
+        logging.exception("CHANGE MOVIE TITLE LOOKUP FAILED order=%s", order_id)
+        bot.reply_to(message, "An samu matsala wajen binciken sunan. Ka sake gwadawa ko ka turo file.")
+        return
+    if reason == "matched":
+        conn = get_all_chat_db_conn(); cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT paid,amount FROM bot_order WHERE id=%s FOR UPDATE", (order_id,))
+            order = cur.fetchone()
+            if not order or int(order[0] or 0) == 1:
+                raise ValueError("Order ba ya nan ko an riga an biya shi.")
+            cur.execute("DELETE FROM bot_order_items WHERE order_id=%s", (order_id,))
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            for item in selected["items"]:
+                cur.execute("""INSERT INTO bot_order_items(order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING""",
+                    (order_id,int(item["id"]),item["file_id"],int(item.get("price") or order[1] or 0),
+                     item.get("file_name"),selected["group_key"]))
+            cur.execute("""UPDATE bot_order SET group_key=%s,item_id=%s,selected_movie_title=%s
+                WHERE id=%s""", (selected["group_key"],int(selected["items"][0]["id"]),
+                                   str(selected["items"][0].get("title") or value),order_id))
+            conn.commit()
+        except Exception:
+            conn.rollback(); logging.exception("CHANGE MOVIE DIRECT GROUP UPDATE FAILED")
+            bot.reply_to(message, "Ba a iya sabunta order ba. Ba a canza tsohon order ba.")
+            return
+        finally:
+            if cur: cur.close()
+            conn.close()
+        with _CHANGE_MOVIE_LOCK:
+            _CHANGE_MOVIE_SESSIONS.pop(operator_id, None)
+            _CHANGE_MOVIE_ORDER_LOCKS.pop(order_id, None)
+        bot.reply_to(message, "✅ An samo fim ɗin a database kuma an sauya group_key na order. Farashin order bai canza ba.")
+        return
+    with _CHANGE_MOVIE_LOCK:
+        session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+        if session:
+            session["stage"] = "collecting_files"
+            session["requested_title"] = value
+    if reason == "ambiguous":
+        prompt = "⚠️ An samu zaɓuɓɓuka fiye da ɗaya. Ba zan yi hasashe ba. Ka turo file/video ɗin da ya dace, sannan Done."
+    else:
+        prompt = "Ba a samu tabbataccen fim ɗin a items ba. Ka turo file/video ɗin, za ka iya turo da yawa, sannan Done."
+    bot.reply_to(message, prompt)
 
 
 # ------------------------------------------------------------
@@ -6963,11 +7069,17 @@ def group_clip_change_movie_receive_file(message):
                 group_clip_debug("CHANGE_MOVIE_UPLOAD_NO_FILE_ID", details={"message_id": message.message_id})
                 return
             file_name = group_clip_change_movie_file_name(message)
+            file_type = "video" if message.video else "document"
+            session.setdefault("files", []).append({
+                "file_id": str(file_id), "file_name": str(file_name),
+                "file_type": file_type, "upload_message_id": int(message.message_id)
+            })
             session["file_id"] = file_id
             session["file_name"] = file_name
-            session["file_type"] = "video" if message.video else "document"
+            session["file_type"] = file_type
             session["upload_message_id"] = int(message.message_id)
             order_id = session["order_id"]
+            file_count = len(session["files"])
         group_clip_debug("CHANGE_MOVIE_FILE_STORED_IN_SESSION", details={
             "operator_id": operator_id, "order_id": order_id, "file_name": file_name,
             "file_type": session.get("file_type"), "file_id_length": len(str(file_id)),
@@ -6975,10 +7087,10 @@ def group_clip_change_movie_receive_file(message):
         })
         sent = bot.send_message(
             MOVIE_CHECKER,
-            "📥 <b>An karbi sabon fim.</b>\n\n"
+            f"📥 <b>An karɓi file na {file_count}.</b>\n\n"
             f"📄 <b>File name:</b> <code>{group_clip_safe(file_name)}</code>\n\n"
-            "Idan wannan shi ne fim din da za a saka, danna <b>Done</b>.\n"
-            "Idan ba daidai ba ne, ka sake turo wani file ko ka yi Cancel.",
+            "Za ka iya ci gaba da turo sauran files. Danna <b>Done</b> idan ka gama.\n"
+            "Idan ka yi kuskure, danna Cancel.",
             parse_mode="HTML",
             reply_markup=group_clip_change_movie_keyboard(order_id, include_done=True)
         )
@@ -7008,180 +7120,85 @@ def group_clip_change_movie_receive_file(message):
     )
 )
 def group_clip_change_movie_done_callback(call):
+    """Replace the order's complete file set with all checker uploads."""
     try:
         if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
             bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
             return
-
         if not call.from_user:
             bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
             return
 
         order_id = call.data.split(":", 1)[1].strip()
         operator_id = int(call.from_user.id)
-        group_clip_debug("CHANGE_MOVIE_DONE_CLICKED", details={
-            "chat_id": call.message.chat.id, "callback_message_id": call.message.message_id,
-            "operator_id": operator_id, "order_id": order_id,
-            "callback_data": call.data
-        })
-
         with _CHANGE_MOVIE_LOCK:
             session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
-            if (
-                not session
-                or session.get("order_id") != order_id
-                or not session.get("file_id")
-                or _CHANGE_MOVIE_ORDER_LOCKS.get(order_id) != operator_id
-            ):
-                group_clip_debug("CHANGE_MOVIE_DONE_SESSION_VALIDATION_FAILED", details={
-                    "operator_id": operator_id, "order_id": order_id,
-                    "session_exists": bool(session),
-                    "session_order_id": (session or {}).get("order_id"),
-                    "session_has_file_id": bool((session or {}).get("file_id")),
-                    "order_lock_owner": _CHANGE_MOVIE_ORDER_LOCKS.get(order_id)
-                })
-                bot.answer_callback_query(
-                    call.id,
-                    "Wannan ba session dinka ba ne ko kuma ba ka turo sabon file ba.",
-                    show_alert=True
-                )
+            if (not session or session.get("order_id") != order_id
+                    or _CHANGE_MOVIE_ORDER_LOCKS.get(order_id) != operator_id):
+                bot.answer_callback_query(call.id, "Wannan session ba naka ba ne.", show_alert=True)
                 return
+            files = list(session.get("files") or [])
+            if not files and session.get("file_id"):
+                files = [{"file_id": session["file_id"],
+                          "file_name": session.get("file_name") or "unknown_file"}]
+        if not files:
+            bot.answer_callback_query(call.id, "Ka turo file daya ko fiye kafin Done.", show_alert=True)
+            return
 
-            new_file_id = session["file_id"]
-            new_file_name = session.get("file_name") or "unknown_file"
-
-        group_clip_debug("CHANGE_MOVIE_DONE_SESSION_VALIDATED", details={
-            "operator_id": operator_id, "order_id": order_id,
-            "file_name": new_file_name, "file_id_length": len(str(new_file_id))
-        })
+        group_key = "MC-CHANGE-" + uuid.uuid4().hex.upper()
         conn = get_all_chat_db_conn()
-        group_clip_debug("CHANGE_MOVIE_DB_CONNECTED", details={"order_id": order_id})
-        cur = conn.cursor()
+        cur = None
         try:
-            # DUBA KO file_name COLUMN YANA NAN
-            cur.execute("""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM information_schema.columns
-                    WHERE table_name = 'bot_order_items'
-                      AND column_name = 'file_name'
-                )
-            """)
-            has_file_name = bool(cur.fetchone()[0])
-            group_clip_debug("CHANGE_MOVIE_DB_SCHEMA_CHECKED", details={
-                "order_id": order_id, "file_name_column_exists": has_file_name
-            })
-
-            # IDAN BABU COLUMN, A KIRKIRE SHI
-            if not has_file_name:
-                cur.execute("""
-                    ALTER TABLE bot_order_items
-                    ADD COLUMN IF NOT EXISTS file_name TEXT
-                """)
-
-            cur.execute("""
-                SELECT paid, item_id, checker_chat_id
-                FROM bot_order
-                WHERE id=%s
-                FOR UPDATE
-            """, (order_id,))
+            cur = conn.cursor()
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ALTER COLUMN item_id DROP NOT NULL")
+            cur.execute("SELECT paid,checker_chat_id,amount FROM bot_order WHERE id=%s FOR UPDATE", (order_id,))
             order = cur.fetchone()
-            group_clip_debug("CHANGE_MOVIE_DB_ORDER_LOOKUP", details={
-                "order_id": order_id, "order_found": bool(order)
-            })
-
             if not order:
-                conn.rollback()
-                bot.answer_callback_query(call.id, "Ba a samu order din ba.", show_alert=True)
-                return
-
-            paid, item_id, checker_chat_id = order
+                raise ValueError("Ba a samu order din ba.")
+            paid, checker_chat_id, amount = order
             if int(paid or 0) == 1:
-                conn.rollback()
-                bot.answer_callback_query(
-                    call.id,
-                    "An riga an biya order din. Ba za a iya canza shi ba.",
-                    show_alert=True
-                )
-                return
-
+                raise ValueError("An riga an biya order din; ba za a iya canza shi ba.")
             if int(checker_chat_id or 0) != int(MOVIE_CHECKER):
-                conn.rollback()
-                bot.answer_callback_query(
-                    call.id, "Order din ba na MOVIE_CHECKER ba ne.", show_alert=True
-                )
-                return
+                raise ValueError("Order din ba na MOVIE_CHECKER ba ne.")
 
-            # UPDATE FILE_ID DA FILE_NAME TARE
-            cur.execute("""
-                UPDATE bot_order_items
-                SET file_id=%s,
-                    file_name=%s
-                WHERE order_id=%s AND item_id=%s
-            """, (
-                new_file_id,
-                new_file_name,
-                order_id,
-                int(item_id)
-            ))
-            group_clip_debug("CHANGE_MOVIE_DB_UPDATE_EXECUTED", details={
-                "order_id": order_id, "item_id": item_id, "updated_rows": cur.rowcount
-            })
-
-            if cur.rowcount < 1:
-                conn.rollback()
-                bot.answer_callback_query(
-                    call.id,
-                    "Ba a samu file record na order din ba.",
-                    show_alert=True
-                )
-                return
-
+            # Keep the existing order/payment record and amount; replace only its files.
+            cur.execute("DELETE FROM bot_order_items WHERE order_id=%s", (order_id,))
+            for uploaded in files:
+                cur.execute("""INSERT INTO bot_order_items
+                    (order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES (%s,NULL,%s,%s,%s,%s)""",
+                    (order_id, str(uploaded.get("file_id")), int(amount or 0),
+                     str(uploaded.get("file_name") or "unknown_file"), group_key))
+            cur.execute("UPDATE bot_order SET group_key=%s WHERE id=%s", (group_key, order_id))
             conn.commit()
-            group_clip_debug("CHANGE_MOVIE_DB_COMMIT_SUCCESS", details={"order_id": order_id})
         except Exception:
             conn.rollback()
-            group_clip_debug("CHANGE_MOVIE_DB_TRANSACTION_ROLLED_BACK", details={"order_id": order_id},
-                             error=traceback.format_exc())
             raise
         finally:
-            cur.close()
+            if cur: cur.close()
             conn.close()
 
         with _CHANGE_MOVIE_LOCK:
             _CHANGE_MOVIE_SESSIONS.pop(operator_id, None)
             _CHANGE_MOVIE_ORDER_LOCKS.pop(order_id, None)
-
-        group_clip_debug("CHANGE_MOVIE_SESSION_CLEARED_AFTER_COMMIT", details={
-            "operator_id": operator_id, "order_id": order_id
-        })
-        bot.answer_callback_query(call.id, "An canza fim din cikin nasara.")
-        group_clip_debug("CHANGE_MOVIE_SUCCESS_CALLBACK_ANSWERED", details={"order_id": order_id})
+        bot.answer_callback_query(call.id, "An sabunta files din order cikin nasara.")
         bot.send_message(
             MOVIE_CHECKER,
-            "✅ <b>DONE!</b>\n"
-            "An sabunta file_id da file_name na wannan order cikin nasara.\n\n"
-            f"📄 <b>File name:</b> <code>{group_clip_safe(new_file_name)}</code>",
+            "✅ <b>CHANGE MOVIE COMPLETED</b>\n"
+            f"An adana files {len(files)} a <code>bot_order_items</code>.\n"
+            f"Group key: <code>{group_clip_safe(group_key)}</code>\n"
+            "Farashin order bai canza ba.",
             parse_mode="HTML"
         )
-        logging.info(
-            "CHANGE MOVIE COMPLETED order=%s operator=%s file_name=%s",
-            order_id, operator_id, new_file_name
-        )
-
-    except Exception:
+        logging.info("CHANGE MOVIE COMPLETED order=%s operator=%s files=%s group=%s",
+                     order_id, operator_id, len(files), group_key)
+    except Exception as exc:
         logging.exception("CHANGE MOVIE DONE FAILED")
-        group_clip_debug("CHANGE_MOVIE_DONE_EXCEPTION", details={
-            "callback_id": getattr(call, "id", None),
-            "operator_id": getattr(getattr(call, "from_user", None), "id", None),
-            "callback_data": getattr(call, "data", None)
-        }, error=traceback.format_exc())
         try:
-            bot.answer_callback_query(
-                call.id,
-                "An samu matsala. Ba a tabbatar da canjin ba.",
-                show_alert=True
-            )
+            bot.answer_callback_query(call.id, "An samu matsala. Ba a tabbatar da canjin ba.", show_alert=True)
+            bot.send_message(MOVIE_CHECKER, f"❌ Ba a kammala canjin ba: {group_clip_safe(exc)}")
         except Exception:
             pass
 
@@ -7613,12 +7630,18 @@ def handle_ai_order_payment(
 
                 continue
 
-            caption = ai_order_build_caption(
-                item=item,
-                item_index=index,
-                total_items=total_items,
-                order_title=movie_title
-            )
+            if total_items > 1:
+                caption = ai_order_multi_file_caption(
+                    item=item, item_index=index - 1,
+                    total_items=total_items, order_title=movie_title
+                )
+            else:
+                caption = ai_order_build_caption(
+                    item=item,
+                    item_index=index,
+                    total_items=total_items,
+                    order_title=movie_title
+                )
 
             file_name = str(
                 item.get("file_name") or ""
@@ -8014,7 +8037,6 @@ def ai_order_send_payment_notification(
 #END
 
 
-
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
 # PRIORITY:
@@ -8023,221 +8045,105 @@ def ai_order_send_payment_notification(
 # =============================================================
 
 def ai_order_fetch_delivery_items(order_id, group_key):
-
-    # ---------------------------------------------------------
-    # 1. READ PURCHASED ITEMS
-    # CHECK WHETHER bot_order_items HAS file_name COLUMN
-    # ---------------------------------------------------------
-
+    """Read order-owned files first; catalogue lookup is metadata/fallback only."""
     order_conn = get_all_chat_db_conn()
     order_cur = None
-
     try:
-
-        order_cur = order_conn.cursor(
-            cursor_factory=RealDictCursor
-        )
-
-        order_cur.execute("""
-            SELECT EXISTS (
-                SELECT 1
-                FROM information_schema.columns
-                WHERE table_name = 'bot_order_items'
-                  AND column_name = 'file_name'
-            ) AS has_file_name
-        """)
-
-        column_info = order_cur.fetchone()
-
-        has_file_name = bool(
-            column_info and column_info.get("has_file_name")
-        )
-
-        if has_file_name:
-
-            order_cur.execute("""
-                SELECT item_id, file_id, price, file_name
-                FROM bot_order_items
-                WHERE order_id=%s
-                ORDER BY item_id ASC
-            """, (str(order_id),))
-
-        else:
-
-            order_cur.execute("""
-                SELECT item_id, file_id, price, NULL AS file_name
-                FROM bot_order_items
-                WHERE order_id=%s
-                ORDER BY item_id ASC
-            """, (str(order_id),))
-
-        purchased_items = order_cur.fetchall()
-
-    except Exception:
-
-        logging.exception(
-            "AI PURCHASED ITEMS QUERY FAILED order=%s",
-            order_id
-        )
-
-        raise
-
+        order_cur = order_conn.cursor(cursor_factory=RealDictCursor)
+        order_cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+        order_cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+        order_conn.commit()
+        order_cur.execute("""SELECT item_id,file_id,price,file_name,group_key
+            FROM bot_order_items WHERE order_id=%s ORDER BY COALESCE(item_id,0),file_name""",(str(order_id),))
+        purchased = order_cur.fetchall() or []
+        order_cur.execute("SELECT selected_movie_title,group_key FROM bot_order WHERE id=%s",(str(order_id),))
+        order_row = order_cur.fetchone() or {}
     finally:
-
-        if order_cur:
-            order_cur.close()
-
+        if order_cur: order_cur.close()
         order_conn.close()
 
-    if not purchased_items:
-        return []
+    # Prefer the catalogue group when it exists: every file under the group_key
+    # belongs to this delivery. Keep order-owned file_id overrides when present.
+    if group_key:
+        movie_conn = get_conn()
+        movie_cur = None
+        try:
+            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("SELECT id,title,file_id,group_key FROM items WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC", (str(group_key),))
+            catalogue_rows = movie_cur.fetchall() or []
+            if catalogue_rows:
+                movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+                if movie_cur.fetchone()[0]:
+                    movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s", (str(group_key),))
+                    catalogue_names = {int(x['id']): x.get('file_name') for x in movie_cur.fetchall()}
+                else:
+                    catalogue_names = {}
+                order_overrides = {int(x['item_id']): x for x in purchased if x.get('item_id') is not None}
+                output = []
+                for item in catalogue_rows:
+                    item_id = int(item['id'])
+                    override = order_overrides.get(item_id) or {}
+                    output.append({
+                        "item_id": item_id,
+                        "file_id": override.get('file_id') or item.get('file_id'),
+                        "title": item.get('title') or str(order_row.get('selected_movie_title') or ''),
+                        "file_name": (override.get('file_name') or catalogue_names.get(item_id) or '').strip(),
+                        "group_key": item.get('group_key')
+                    })
+                return [x for x in output if x.get('file_id')]
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
 
-    purchased_ids = {
-        int(x["item_id"])
-        for x in purchased_items
-        if x.get("item_id") is not None
-    }
+    # If the group_key is absent from items, deliver the files saved directly
+    # against this order in bot_order_items.
+    if not purchased and group_key:
+        movie_conn = get_conn()
+        movie_cur = None
+        try:
+            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("""SELECT id,title,file_id,group_key FROM items
+                WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC""",(str(group_key),))
+            rows = movie_cur.fetchall() or []
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+            if movie_cur.fetchone()[0]:
+                movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s",(str(group_key),))
+                names={int(x['id']):x.get('file_name') for x in movie_cur.fetchall()}
+            else: names={}
+            return [{"item_id":x['id'],"file_id":x['file_id'],"title":x.get('title') or '',
+                     "file_name":names.get(int(x['id'])) or '',"group_key":x.get('group_key')} for x in rows]
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
 
-    # ---------------------------------------------------------
-    # 2. FIND ORIGINAL MOVIE RECORDS USING group_key
-    # CHECK WHETHER items HAS file_name COLUMN
-    # ---------------------------------------------------------
-
-    movie_conn = get_conn()
-    movie_cur = None
-
-    try:
-
-        movie_cur = movie_conn.cursor(
-            cursor_factory=RealDictCursor
-        )
-
-        movie_cur.execute("""
-            SELECT EXISTS (
-                SELECT 1
-                FROM information_schema.columns
-                WHERE table_name = 'items'
-                  AND column_name = 'file_name'
-            ) AS has_file_name
-        """)
-
-        movie_column_info = movie_cur.fetchone()
-
-        items_has_file_name = bool(
-            movie_column_info
-            and movie_column_info.get("has_file_name")
-        )
-
-        if items_has_file_name:
-
-            movie_cur.execute("""
-                SELECT
-                    id,
-                    title,
-                    file_name,
-                    group_key
-                FROM items
-                WHERE group_key=%s
-                ORDER BY id ASC
-            """, (str(group_key),))
-
-        else:
-
-            movie_cur.execute("""
-                SELECT
-                    id,
-                    title,
-                    NULL AS file_name,
-                    group_key
-                FROM items
-                WHERE group_key=%s
-                ORDER BY id ASC
-            """, (str(group_key),))
-
-        movie_rows = movie_cur.fetchall()
-
-    except Exception:
-
-        logging.exception(
-            "AI MOVIE ITEMS QUERY FAILED group_key=%s",
-            group_key
-        )
-
-        raise
-
-    finally:
-
-        if movie_cur:
-            movie_cur.close()
-
-        movie_conn.close()
-
-    movie_by_id = {
-        int(x["id"]): x
-        for x in movie_rows
-    }
-
-    # ---------------------------------------------------------
-    # 3. MATCH PURCHASED ITEMS
-    #
-    # bot_order_items.file_id IS ALWAYS THE FILE TO SEND.
-    # DO NOT REPLACE IT WITH items.file_id.
-    #
-    # file_name PRIORITY:
-    # bot_order_items.file_name FIRST.
-    # items.file_name SECOND IF EMPTY.
-    # ---------------------------------------------------------
-
-    delivery_items = []
-
-    for purchased in purchased_items:
-
-        item_id = int(purchased["item_id"])
-        original = movie_by_id.get(item_id)
-
-        if not original:
-
-            logging.error(
-                "AI ORIGINAL ITEM NOT FOUND "
-                "order=%s item_id=%s group_key=%s",
-                order_id,
-                item_id,
-                group_key
-            )
-
-            continue
-
-        delivery_file_id = purchased.get("file_id")
-
-        if not delivery_file_id:
-
-            logging.error(
-                "AI ORDER FILE ID MISSING order=%s item_id=%s",
-                order_id,
-                item_id
-            )
-
-            continue
-
-        file_name = (
-            purchased.get("file_name") or ""
-        ).strip()
-
-        if not file_name:
-
-            file_name = (
-                original.get("file_name") or ""
-            ).strip()
-
-        delivery_items.append({
-            "item_id": item_id,
-            "file_id": delivery_file_id,
-            "title": original.get("title") or "",
-            "file_name": file_name,
-            "group_key": original.get("group_key")
-        })
-
-    return delivery_items
+    # For legacy rows, item_id joins to items; new manual rows have NULL item_id and
+    # carry file_name/group_key directly in bot_order_items.
+    ids=[int(x['item_id']) for x in purchased if x.get('item_id') is not None]
+    meta={}
+    if ids:
+        movie_conn=get_conn(); movie_cur=None
+        try:
+            movie_cur=movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("SELECT id,title,group_key FROM items WHERE id=ANY(%s)",(ids,))
+            meta={int(x['id']):x for x in (movie_cur.fetchall() or [])}
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+            if movie_cur.fetchone()[0]:
+                movie_cur.execute("SELECT id,file_name FROM items WHERE id=ANY(%s)",(ids,))
+                for x in movie_cur.fetchall():
+                    if int(x['id']) in meta: meta[int(x['id'])]['file_name']=x.get('file_name')
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
+    title=str(order_row.get('selected_movie_title') or '')
+    result=[]
+    for index,row in enumerate(purchased,1):
+        if not row.get('file_id'): continue
+        item_meta=meta.get(int(row['item_id'])) if row.get('item_id') is not None else None
+        result.append({"item_id":row.get('item_id') or index,"file_id":row['file_id'],
+            "title":(item_meta or {}).get('title') or title,
+            "file_name":(row.get('file_name') or (item_meta or {}).get('file_name') or '').strip(),
+            "group_key":row.get('group_key') or (item_meta or {}).get('group_key') or group_key})
+    return result
 
 
 def ai_order_fetch_manual_review_delivery_items(order_id):
@@ -8518,6 +8424,44 @@ def ai_order_sort_delivery_items(items):
 
 
 # =============================================================
+# AI ORDER — MULTI-FILE DELIVERY NAME HELPERS
+# =============================================================
+def ai_order_original_filename_meta(file_name):
+    raw = re.sub(r"\.[A-Za-z0-9]{2,8}$", "", str(file_name or ""))
+    working = re.sub(r"(?<!\d)(?:\+?\d[\d\s().-]{8,}\d)(?!\d)", " ", raw)
+    working = re.sub(r"@\w+", " ", working)
+    episodes = [int(x) for x in re.findall(r"(?<!\d)(\d{1,3})(?!\d)", working)
+                if not 1900 <= int(x) <= 2100]
+    for company in sorted(AI_MOVIE_COMPANY_PRIORITY, key=len, reverse=True):
+        working = re.sub(r"(?<![A-Za-z0-9])" + re.escape(company) + r"(?![A-Za-z0-9])", " ", working, flags=re.I)
+    working = re.sub(r"\b(?:MASTER|EP|EPISODE|PART|HD|FHD|FULL|WEBRIP|WEB|720P|1080P|1440P|2160P|4K|UPLOADED|FROM|TELEGRAM)\b", " ", working, flags=re.I)
+    working = re.sub(r"(?<!\d)\d{1,3}(?!\d)", " ", working)
+    working = re.sub(r"\s+", " ", working).strip(" -_.,")
+    return {"raw": raw, "core": working, "episodes": episodes}
+
+
+def ai_order_multi_file_caption(item, item_index, total_items, order_title):
+    """Use each original filename for multi-file deliveries; preserve episode order."""
+    admin_title = str(item.get("title") or order_title or "MOVIE")
+    meta = ai_order_original_filename_meta(item.get("file_name") or "")
+    core = meta.get("core") or group_clip_strip_company_from_title(admin_title)[0] or admin_title
+    admin_episodes = [int(x) for x in re.findall(r"(?<!\d)(\d{1,3})(?!\d)", admin_title)
+                      if not 1900 <= int(x) <= 2100]
+    episode = meta["episodes"][0] if meta.get("episodes") else None
+    if episode is None and len(admin_episodes) == total_items and 0 <= item_index < len(admin_episodes):
+        episode = admin_episodes[item_index]
+    company = group_clip_detect_company(admin_title) or group_clip_detect_company(order_title)
+    parts = [core]
+    if episode is not None and not re.search(r"(?<!\d)" + str(episode) + r"(?!\d)", core):
+        parts.append(str(episode))
+    if company:
+        parts.append(company)
+    final_title = re.sub(r"\s+", " ", " ".join(parts)).strip().upper()
+    suffix = "MASTER" if "SULTAN" in str(company or "").upper() else "DUBSTUDIO"
+    return f"{final_title} {suffix}\nUploader From @Algaitabot Telegram"
+
+
+# =============================================================
 # AI ORDER — SMART DELIVERY CAPTION
 # REUSES EXISTING DELIVER CAPTION BUILDER
 # =============================================================
@@ -8708,65 +8652,31 @@ def group_clip_ai_review_update_task(task_id, values):
 
 
 def group_clip_ai_review_find_items_by_title(movie_title):
-    """
-    Search Movie DB items.title directly.
-    Only normalized exact title matches are accepted; distinct group_keys
-    are treated as ambiguous instead of guessing between movies.
-    """
-    requested_key = group_clip_title_match_key(movie_title)
-    if not requested_key:
+    """Resolve operator title through movies_name aliases/year, then rank every linked items group."""
+    raw = str(movie_title or '').strip()
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", raw)
+    if not year_match:
         return None, "not_found"
-
-    conn = get_conn()
-    cur = None
-    try:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("""
-            SELECT id,title,price,file_id,group_key
-            FROM items
-            WHERE title ILIKE %s
-            ORDER BY id ASC
-            LIMIT 300
-        """, (f"%{str(movie_title).strip()}%",))
-        candidates = cur.fetchall()
-    finally:
-        if cur:
-            cur.close()
-        conn.close()
-
-    exact = [
-        item for item in candidates
-        if group_clip_title_match_key(item.get("title")) == requested_key
-    ]
-    group_keys = {
-        str(item.get("group_key"))
-        for item in exact
-        if item.get("group_key")
-    }
-
-    if not exact or not group_keys:
+    year = int(year_match.group(1))
+    clean_title, _company = group_clip_strip_company_from_title(raw)
+    clean_title = re.sub(r"\b" + str(year) + r"\b", " ", clean_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    groups = group_clip_find_movie_group_keys(clean_title, year)
+    if not groups:
         return None, "not_found"
-
-    if len(group_keys) != 1:
-        return None, "ambiguous"
-
-    selected_key = next(iter(group_keys))
-    selected_items = group_clip_fetch_items_for_group_keys([selected_key])
-    selected_items = sorted(selected_items, key=lambda item: int(item["id"]))
-    selected_items = [item for item in selected_items if item.get("file_id")]
-
-    if not selected_items:
+    keys = list(dict.fromkeys(str(x['group_key']) for x in groups if x.get('group_key')))
+    rows = group_clip_fetch_items_for_group_keys(keys)
+    selected, reason = group_clip_select_movie_group(groups, rows)
+    if not selected:
+        return None, "no_files" if reason == "no_files" else "ambiguous"
+    usable = [x for x in selected['items'] if x.get('file_id')]
+    if not usable:
         return None, "no_files"
-
-    price = int(selected_items[0].get("price") or 0)
+    price = int(usable[0].get('price') or 0)
     if price <= 0:
         return None, "invalid_price"
-
-    return {
-        "group_key": selected_key,
-        "items": selected_items,
-        "price": price
-    }, "matched"
+    return {"group_key": selected['group_key'], "items": usable, "price": price,
+            "company": selected.get('company')}, "matched"
 
 
 def group_clip_find_items_by_title_and_company(movie_title, company):
@@ -8846,20 +8756,10 @@ def group_clip_find_items_by_title_and_company(movie_title, company):
 
 
 def group_clip_ai_review_create_order(
-    task_id,
-    payload,
-    movie_title,
-    amount,
-    source,
-    selected_items=None,
-    uploaded_files=None
+    task_id, payload, movie_title, amount, source,
+    selected_items=None, uploaded_files=None
 ):
-    """
-    Adapter only: reuse the original group_clip_create_ai_order() order engine.
-    Operator-uploaded files are registered in the existing Movie DB items table
-    under a task-specific group_key, then passed to the original order creator.
-    This function does not create bot_order records itself.
-    """
+    """Create one order; manual uploads live only in bot_order_items, never in items."""
     task_id = str(task_id)
     user_id = int(payload["user_id"])
     amount = int(amount)
@@ -8867,141 +8767,80 @@ def group_clip_ai_review_create_order(
         raise ValueError("Farashin fim bai dace ba.")
 
     if source == "items_title":
-        selected_items = sorted(
-            list(selected_items or []),
-            key=lambda item: int(item["id"])
-        )
+        selected_items = sorted(list(selected_items or []), key=lambda x: int(x['id']))
         if not selected_items:
             raise ValueError("Ba a samu files a items ba.")
-        group_key = str(selected_items[0].get("group_key") or "")
+        group_key = str(selected_items[0].get('group_key') or '')
         if not group_key:
             raise ValueError("group_key na fim bai samu ba.")
-
+        order_id, saved_amount, _ = group_clip_create_ai_order(
+            task_id, user_id,
+            {"group_key": group_key, "items": selected_items},
+            str(movie_title).strip(), 0
+        )
     elif source == "operator_files":
-        uploaded_files = list(uploaded_files or [])
+        uploaded_files = [x for x in (uploaded_files or []) if x.get('file_id')]
         if not uploaded_files:
             raise ValueError("Ba a samu video/file daga operator ba.")
-
-        group_key = f"manual_review:{task_id}"
-        movie_conn = get_conn()
-        movie_cur = None
+        group_key = "MC-" + uuid.uuid4().hex.upper()
+        order_id = str(uuid.uuid4())
+        conn = get_all_chat_db_conn()
+        cur = None
         try:
-            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
-            movie_cur.execute(
-                """
-                SELECT id,title,price,file_id,file_name,group_key
-                FROM items
-                WHERE group_key=%s
-                ORDER BY id ASC
-                """,
-                (group_key,)
-            )
-            selected_items = movie_cur.fetchall()
-
-            if not selected_items:
-                for uploaded in uploaded_files:
-                    file_id = str(uploaded.get("file_id") or "").strip()
-                    if not file_id:
-                        continue
-                    file_name = str(uploaded.get("file_name") or "movie_file").strip()
-                    movie_cur.execute(
-                        """
-                        INSERT INTO items (title,price,file_id,file_name,group_key)
-                        VALUES (%s,%s,%s,%s,%s)
-                        RETURNING id,title,price,file_id,file_name,group_key
-                        """,
-                        (
-                            str(movie_title).strip(),
-                            amount,
-                            file_id,
-                            file_name,
-                            group_key
-                        )
-                    )
-                    row = movie_cur.fetchone()
-                    if row:
-                        selected_items.append(row)
-                movie_conn.commit()
+            cur = conn.cursor()
+            # Additive compatibility migration. Existing item-linked rows remain valid;
+            # NULL item_id rows represent checker uploads that do not exist in items.
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            cur.execute("ALTER TABLE bot_order_items ALTER COLUMN item_id DROP NOT NULL")
+            cur.execute("SELECT user_id FROM tasks WHERE task_id=%s FOR UPDATE", (task_id,))
+            task_row = cur.fetchone()
+            if not task_row or int(task_row[0] or 0) != user_id:
+                raise ValueError("Task din ba na wannan user ba ne.")
+            cur.execute("""INSERT INTO bot_order
+                (id,user_id,movie_id,item_id,amount,paid,pay_ref,type,task_id,group_key,
+                 selected_movie_title,selected_movie_year,checker_chat_id,checker_message_id)
+                VALUES (%s,%s,NULL,NULL,%s,0,NULL,'AI order',%s,%s,%s,0,%s,%s)""",
+                (order_id,user_id,amount,task_id,group_key,str(movie_title).strip(),
+                 int(MOVIE_CHECKER),int(payload['checker_message_id'])))
+            for uploaded in uploaded_files:
+                cur.execute("""INSERT INTO bot_order_items
+                    (order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES (%s,NULL,%s,%s,%s,%s)""",
+                    (order_id,str(uploaded['file_id']),amount,
+                     str(uploaded.get('file_name') or 'movie_file'),group_key))
+            conn.commit()
+            saved_amount = amount
         except Exception:
-            movie_conn.rollback()
-            logging.exception(
-                "AI MANUAL REVIEW MOVIE ITEMS REGISTRATION FAILED task=%s",
-                task_id
-            )
+            conn.rollback()
+            logging.exception("MOVIE CHECKER ORDER FILE SAVE FAILED task=%s", task_id)
             raise
         finally:
-            if movie_cur:
-                movie_cur.close()
-            movie_conn.close()
-
-        selected_items = sorted(
-            list(selected_items or []),
-            key=lambda item: int(item["id"])
-        )
-        if not selected_items:
-            raise ValueError("Ba a samu file mai inganci daga operator ba.")
+            if cur: cur.close()
+            conn.close()
     else:
         raise ValueError("Manual review source bai dace ba.")
 
-    selected_movie = {
-        "group_key": group_key,
-        "items": selected_items
-    }
-
-    # Use the same original order function used by the automatic AI flow.
-    order_id, saved_amount, created_items = group_clip_create_ai_order(
-        task_id=task_id,
-        user_id=user_id,
-        selected_movie=selected_movie,
-        movie_title=str(movie_title).strip(),
-        movie_year=0
-    )
-
-    # Attach the Movie Checker message to that same original order.
     conn = get_all_chat_db_conn()
     cur = None
     try:
         cur = conn.cursor()
-        cur.execute(
-            """
-            UPDATE bot_order
-            SET checker_chat_id=%s,
-                checker_message_id=%s,
-                selected_movie_title=%s,
-                selected_movie_year=0
-            WHERE id=%s
-            """,
-            (
-                int(MOVIE_CHECKER),
-                int(payload["checker_message_id"]),
-                str(movie_title).strip(),
-                str(order_id)
-            )
-        )
+        cur.execute("""UPDATE bot_order SET checker_chat_id=%s,checker_message_id=%s,
+            selected_movie_title=%s,selected_movie_year=0,group_key=%s WHERE id=%s""",
+            (int(MOVIE_CHECKER),int(payload['checker_message_id']),str(movie_title).strip(),group_key,str(order_id)))
+        cur.execute("""UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+            updated_at=NOW() WHERE task_id=%s""",
+            (json.dumps({"manual_review_done":True,"manual_review_source":source,
+                         "manual_review_title":str(movie_title).strip(),"manual_review_price":amount,
+                         "manual_review_files":uploaded_files or [],"selected_movie_title":str(movie_title).strip(),
+                         "selected_group_key":group_key,"bot_order_id":str(order_id)}),task_id))
         conn.commit()
     except Exception:
         conn.rollback()
-        logging.exception(
-            "AI MANUAL REVIEW ORDER METADATA UPDATE FAILED task=%s",
-            task_id
-        )
         raise
     finally:
-        if cur:
-            cur.close()
+        if cur: cur.close()
         conn.close()
-
-    group_clip_ai_review_update_task(task_id, {
-        "manual_review_done": True,
-        "manual_review_source": source,
-        "manual_review_title": str(movie_title).strip(),
-        "manual_review_price": int(saved_amount),
-        "selected_movie_title": str(movie_title).strip(),
-        "selected_group_key": group_key,
-        "checker_chat_id": int(MOVIE_CHECKER),
-        "checker_message_id": int(payload["checker_message_id"])
-    })
-
     return str(order_id), int(saved_amount), group_key
 
 
@@ -9464,7 +9303,9 @@ from datetime import datetime, timezone
 from telebot import types
 from psycopg2.extras import RealDictCursor
 
-PHOTO_CHECK_TIMEOUT_SECONDS = 30 * 60
+# Disabled by default. Set to 30 * 60 when the photo-to-Clip timeout
+# workflow is intentionally enabled in a future release.
+PHOTO_CHECK_TIMEOUT_SECONDS = 0
 PHOTO_CHECK_POLL_SECONDS = 60
 
 _PHOTO_CONFIRMATIONS = {}
@@ -9636,12 +9477,19 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
     # The checker post is already marked sent. An acknowledgement failure must
     # not clear that marker or trigger another checker post.
     try:
-        ack = photo_system_send_user_photo(
-            payload,
-            "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
-            "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+        # Keep the original customer photo until a reviewer chooses an outcome.
+        # The acknowledgement is text-only; final outcome/order will resend the
+        # stored original photo with its new caption, then delete the old photo.
+        ack = bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
+                "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+            ),
+            parse_mode="HTML"
         )
         photo_system_update_task(task_id, {
+            "ack_message_id": int(ack.message_id),
             "not_found_ack_message_id": int(ack.message_id)
         })
     except Exception:
@@ -9691,13 +9539,7 @@ def photo_system_process_completed_task(task_id, payload, result_json):
         or ""
     ).strip()
     if company:
-        movie_title = re.sub(
-            r"\s*[\(\[\{]\s*" + re.escape(company) + r"\s*[\)\]\}]",
-            " ",
-            movie_title,
-            flags=re.IGNORECASE
-        )
-        movie_title = re.sub(r"\s+", " ", movie_title).strip()
+        movie_title, _detected_company = group_clip_strip_company_from_title(movie_title)
     year_value = (
         result_json.get("movie_year")
         or result_json.get("year")
@@ -10023,15 +9865,17 @@ def photo_system_send_user_photo(payload, caption, reply_markup=None):
     user_id = int(payload["user_id"])
     photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
     original_id = int(payload.get("user_photo_message_id") or payload["telegram_message_id"])
+    # Do not reply to the old photo message: it may have been deleted by an
+    # earlier acknowledgement in legacy tasks. The stored file_id is the source.
     sent = bot.send_photo(
         chat_id=user_id,
         photo=photo_id,
         caption=caption,
         parse_mode="HTML",
-        reply_markup=reply_markup,
-        reply_to_message_id=original_id
+        reply_markup=reply_markup
     )
-    # Never remove the source until Telegram confirms the replacement was sent.
+    # Delete the original photo and waiting acknowledgement only after Telegram
+    # confirms the replacement photo was successfully sent.
     photo_system_delete_original(payload)
     return sent
 
@@ -10529,6 +10373,10 @@ def photo_system_admin_receive_text(message):
 
 
 def photo_system_timeout_worker():
+    # Keep the timeout system available but inactive while the setting is 0.
+    if int(PHOTO_CHECK_TIMEOUT_SECONDS or 0) <= 0:
+        logging.info("PHOTO SYSTEM TIMEOUT WORKER DISABLED (PHOTO_CHECK_TIMEOUT_SECONDS=0)")
+        return
     while True:
         try:
             conn = get_all_chat_db_conn()
@@ -10544,11 +10392,11 @@ def photo_system_timeout_worker():
                       AND COALESCE(payload->>'photo_admin_done','false') <> 'true'
                       AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
                       AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
-                      AND created_at <= NOW() - INTERVAL '30 minutes'
+                      AND created_at <= NOW() - (%s * INTERVAL '1 second')
                     ORDER BY created_at ASC
                     LIMIT 25
                     FOR UPDATE SKIP LOCKED
-                """)
+                """, (int(PHOTO_CHECK_TIMEOUT_SECONDS),))
                 rows = cur.fetchall() or []
                 forwarded = 0
 
@@ -10651,6 +10499,10 @@ def photo_system_timeout_worker():
 
 def photo_system_start_timeout_worker():
     global _PHOTO_TIMEOUT_THREAD_STARTED
+    # 0 means the feature remains installed but is not started.
+    if int(PHOTO_CHECK_TIMEOUT_SECONDS or 0) <= 0:
+        logging.info("PHOTO SYSTEM TIMEOUT NOT STARTED (disabled setting)")
+        return
     if _PHOTO_TIMEOUT_THREAD_STARTED:
         return
     thread = threading.Thread(
@@ -10671,7 +10523,6 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
-
 
 
 
