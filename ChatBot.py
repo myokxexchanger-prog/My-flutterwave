@@ -4077,6 +4077,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4642,7 +4643,7 @@ ADMIN_SHORT = -1006071517884
 CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_BAN_SECONDS = 24 * 60 * 60
 CLIP_USER_RESTRICTION_SECONDS = 2 * 60 * 60
-CLIP_RESULT_CHECK_INTERVAL = 2
+CLIP_RESULT_CHECK_INTERVAL = 15
 CLIP_RESULT_THREAD_STARTED = False
 _CLIP_RESULT_LOCK = threading.Lock()
 _CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
@@ -7582,7 +7583,7 @@ def handle_ai_order_payment(
         # =====================================================
 
         greeting_message = (
-            "🎉🎊ALHAMDULILAH 🎈😍\n\n"
+            "🎉??ALHAMDULILAH 🎈😍\n\n"
             f"Sannu da kokari {full_name} 🥰\n\n"
             "An karbi biyan ka 🥰\n"
             "Kuma ga fim din da ka turo Short video dinsa Complete 😍\n"
@@ -8035,6 +8036,149 @@ def ai_order_send_payment_notification(
         return False
 
 #END
+
+
+# ============================================================
+# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
+# Connection is opened lazily, reused by the same thread, and replaced only
+# when closed/invalid. Ten connection attempts are made per cycle, 4s apart.
+# ============================================================
+try:
+    import time as _db_retry_time
+    import threading as _db_retry_threading
+except Exception:
+    pass
+
+_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+
+
+class _PersistentDBCursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._raw.execute(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL execution error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._raw.executemany(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL batch error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def callproc(self, *args, **kwargs):
+        try:
+            return self._raw.callproc(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL procedure error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PersistentDBConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def cursor(self, *args, **kwargs):
+        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+
+    def close(self):
+        # Keep the thread's connection alive for reuse.
+        return None
+
+    def invalidate(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _db_retry_admin_notice(message):
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(int(_db_admin),
+                "🔴 DATABASE CONNECTION ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"{str(message)[:2500]}\n"
+                "Retry: 1/10 cycle; interval 4 seconds.")
+    except Exception:
+        pass
+
+
+def _db_get_persistent_connection(_original_connect):
+    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    if cached is not None:
+        try:
+            if not getattr(cached._raw, "closed", 0):
+                return cached
+        except Exception:
+            pass
+        try:
+            cached.invalidate()
+        except Exception:
+            pass
+        _DB_RETRY_LOCAL.connection = None
+
+    cycle = 0
+    while True:
+        cycle += 1
+        for attempt in range(1, 11):
+            try:
+                raw = _original_connect()
+                wrapped = _PersistentDBConnection(raw)
+                _DB_RETRY_LOCAL.connection = wrapped
+                return wrapped
+            except Exception as exc:
+                _db_retry_admin_notice(
+                    f"Connection attempt {attempt}/10; cycle {cycle}. "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if attempt < 10:
+                    _db_retry_time.sleep(4)
+        # After ten failures, start a fresh cycle and therefore request a
+        # completely new connection object again; continue until connected.
+        _db_retry_admin_notice(
+            f"An kasa samun DB connection sau 10. Za a fara sabon cycle."
+        )
+
+
+def _install_persistent_db_wrapper(function_name):
+    current = globals().get(function_name)
+    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+        return
+    def _wrapped_connection():
+        return _db_get_persistent_connection(current)
+    _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._original_connection_function = current
+    globals()[function_name] = _wrapped_connection
+
+_install_persistent_db_wrapper("get_all_chat_db_conn")
+_install_persistent_db_wrapper("get_conn")
+
+
+#ALL PART A END
+
+
 
 
 # =============================================================
@@ -10525,18 +10669,160 @@ photo_system_start_timeout_worker()
 #END
 
 
-
-
-
-
-
-
-
-
-
-
-# END BOT 1 VIDEO & PHOTO RECEIVER
 # ============================================================
+# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
+# Connection is opened lazily, reused by the same thread, and replaced only
+# when closed/invalid. Ten connection attempts are made per cycle, 4s apart.
+# ============================================================
+try:
+    import time as _db_retry_time
+    import threading as _db_retry_threading
+except Exception:
+    pass
+
+_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+
+
+class _PersistentDBCursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._raw.execute(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL execution error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._raw.executemany(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL batch error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def callproc(self, *args, **kwargs):
+        try:
+            return self._raw.callproc(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL procedure error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PersistentDBConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def cursor(self, *args, **kwargs):
+        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+
+    def close(self):
+        # Keep the thread's connection alive for reuse.
+        return None
+
+    def invalidate(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _db_retry_admin_notice(message):
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(int(_db_admin),
+                "🔴 DATABASE CONNECTION ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"{str(message)[:2500]}\n"
+                "Retry: 1/10 cycle; interval 4 seconds.")
+    except Exception:
+        pass
+
+
+def _db_get_persistent_connection(_original_connect):
+    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    if cached is not None:
+        try:
+            if not getattr(cached._raw, "closed", 0):
+                return cached
+        except Exception:
+            pass
+        try:
+            cached.invalidate()
+        except Exception:
+            pass
+        _DB_RETRY_LOCAL.connection = None
+
+    cycle = 0
+    while True:
+        cycle += 1
+        for attempt in range(1, 11):
+            try:
+                raw = _original_connect()
+                wrapped = _PersistentDBConnection(raw)
+                _DB_RETRY_LOCAL.connection = wrapped
+                return wrapped
+            except Exception as exc:
+                _db_retry_admin_notice(
+                    f"Connection attempt {attempt}/10; cycle {cycle}. "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if attempt < 10:
+                    _db_retry_time.sleep(4)
+        # After ten failures, start a fresh cycle and therefore request a
+        # completely new connection object again; continue until connected.
+        _db_retry_admin_notice(
+            f"An kasa samun DB connection sau 10. Za a fara sabon cycle."
+        )
+
+
+def _install_persistent_db_wrapper(function_name):
+    current = globals().get(function_name)
+    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+        return
+    def _wrapped_connection():
+        return _db_get_persistent_connection(current)
+    _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._original_connection_function = current
+    globals()[function_name] = _wrapped_connection
+
+_install_persistent_db_wrapper("get_all_chat_db_conn")
+_install_persistent_db_wrapper("get_conn")
+
+
+# END BOT 1 B VIDEO & PHOTO RECEIVER
+# ============================================================
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 import time
@@ -13406,7 +13692,7 @@ Balance: ₦{balance}
 Yi hakuri baka da kudi a wallet din ka
 
 💰 {name} Wallet
-🆔 Wallet ID: <code>{uid}</code>
+?? Wallet ID: <code>{uid}</code>
 
 Balance: ₦0
 """
