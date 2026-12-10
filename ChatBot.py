@@ -58,6 +58,234 @@ wallet_conn.autocommit = True
 wallet_cur = wallet_conn.cursor()
 
 
+
+
+# ============================================================
+# ALL CHAT DATABASE CONNECTION
+# ============================================================
+
+ALL_CHAT_DATABASE_URL = os.environ.get(
+    "ALL_CHAT_DATABASE_URL"
+)
+
+if not ALL_CHAT_DATABASE_URL:
+    raise RuntimeError(
+        "❌ ALL_CHAT_DATABASE_URL is not set"
+    )
+
+
+def get_all_chat_db_conn():
+
+    try:
+
+        chat_conn = psycopg2.connect(
+            ALL_CHAT_DATABASE_URL,
+            connect_timeout=10,
+            sslmode="require"
+        )
+
+        chat_conn.autocommit = False
+
+        return chat_conn
+
+    except Exception as e:
+
+        print(
+            "❌ ALL CHAT DATABASE CONNECTION ERROR:",
+            repr(e)
+        )
+
+        raise
+
+
+# ============================================================
+# ALL CHAT DATABASE CONNECTION READY
+# ============================================================
+
+
+# =============================
+# ENSURE BOT_ORDER_ITEMS TABLE STRUCTURE
+# =============================
+
+def ensure_bot_order_items_table():
+
+    chat_conn = None
+
+    try:
+        # Create a fresh All Chat DB connection
+        chat_conn = get_all_chat_db_conn()
+        chat_cur = chat_conn.cursor()
+
+        # Create table if it does not exist
+        chat_cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_order_items (
+                id BIGSERIAL PRIMARY KEY,
+
+                order_id TEXT NOT NULL
+                    REFERENCES bot_order(id)
+                    ON DELETE CASCADE,
+
+                item_id INTEGER NOT NULL,
+
+                file_id TEXT,
+
+                price INTEGER DEFAULT 0,
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+                UNIQUE(order_id, item_id)
+            )
+        """)
+
+        def ensure_column(column_name, column_type):
+
+            chat_cur.execute("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'bot_order_items'
+                  AND column_name = %s
+            """, (column_name,))
+
+            if not chat_cur.fetchone():
+
+                chat_cur.execute(
+                    f"ALTER TABLE bot_order_items ADD COLUMN {column_name} {column_type}"
+                )
+
+                print(
+                    f"✅ bot_order_items column '{column_name}' added"
+                )
+
+            else:
+                print(
+                    f"✅ bot_order_items column '{column_name}' already exists — SKIPPED"
+                )
+
+        # Required column
+        ensure_column("file_name", "TEXT")
+
+        chat_conn.commit()
+
+        print(
+            "✅ BOT_ORDER_ITEMS TABLE STRUCTURE VERIFIED SUCCESSFULLY"
+        )
+
+    except Exception as e:
+
+        if chat_conn:
+            chat_conn.rollback()
+
+        print(
+            "❌ BOT_ORDER_ITEMS MIGRATION ERROR:",
+            repr(e)
+        )
+
+        logging.exception(
+            "BOT_ORDER_ITEMS MIGRATION FAILED"
+        )
+
+        raise
+
+    finally:
+
+        if chat_conn:
+            chat_conn.close()
+
+
+# =============================
+# RUN MIGRATION ONCE AT STARTUP
+# =============================
+
+ensure_bot_order_items_table()
+
+
+# =============================
+# ENSURE BOT_ORDER TABLE STRUCTURE
+# =============================
+
+def ensure_bot_order_table():
+
+    chat_conn = None
+
+    try:
+        # Create a fresh All Chat DB connection
+        chat_conn = get_all_chat_db_conn()
+        chat_cur = chat_conn.cursor()
+
+        # Create table if it does not exist
+        chat_cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_order (
+                id TEXT PRIMARY KEY,
+                user_id BIGINT,
+                movie_id INTEGER,
+                item_id INTEGER,
+                amount INTEGER,
+                paid INTEGER DEFAULT 0,
+                pay_ref TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                type VARCHAR(20) DEFAULT 'film'
+            )
+        """)
+
+        def ensure_column(column_name, column_type):
+
+            chat_cur.execute("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'bot_order'
+                  AND column_name = %s
+            """, (column_name,))
+
+            if not chat_cur.fetchone():
+
+                chat_cur.execute(
+                    f"ALTER TABLE bot_order ADD COLUMN {column_name} {column_type}"
+                )
+
+                print(f"✅ bot_order column '{column_name}' added")
+
+            else:
+                print(f"✅ bot_order column '{column_name}' already exists")
+
+        # Required columns
+        ensure_column("task_id", "UUID")
+        ensure_column("group_key", "TEXT")
+        ensure_column("selected_movie_title", "TEXT")
+        ensure_column("selected_movie_year", "INTEGER")
+        ensure_column("checker_chat_id", "BIGINT")
+        ensure_column("checker_message_id", "BIGINT")
+
+        chat_conn.commit()
+
+        print("✅ BOT_ORDER TABLE STRUCTURE VERIFIED SUCCESSFULLY")
+
+    except Exception as e:
+
+        if chat_conn:
+            chat_conn.rollback()
+
+        print("❌ BOT_ORDER MIGRATION ERROR:", repr(e))
+        logging.exception("BOT_ORDER MIGRATION FAILED")
+
+        raise
+
+    finally:
+
+        if chat_conn:
+            chat_conn.close()
+
+
+# =============================
+# RUN MIGRATION ONCE AT STARTUP
+# =============================
+
+ensure_bot_order_table()
+
+
+
+
 #=== Farko
 
 def ensure_items_table():
@@ -435,6 +663,309 @@ cart_sessions = {}
 series_sessions = {}
 user_states = {}
 active_links = {}
+
+
+
+
+
+# ============================================================
+# ALL CHAT DATABASE TABLES
+# SHARED BY ALGAITABOT AND ALL WORKERS
+# ============================================================
+
+chat_conn = get_all_chat_db_conn()
+chat_cur = chat_conn.cursor()
+
+
+# ================= WORKERS TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id TEXT PRIMARY KEY,
+    bot_username TEXT,
+    bot_name TEXT,
+    status VARCHAR(30) DEFAULT 'offline',
+    capabilities JSONB DEFAULT '{}'::jsonb,
+    current_task_id UUID,
+    last_heartbeat TIMESTAMPTZ,
+    last_started_at TIMESTAMPTZ,
+    last_stopped_at TIMESTAMPTZ,
+    total_tasks INTEGER DEFAULT 0,
+    successful_tasks INTEGER DEFAULT 0,
+    failed_tasks INTEGER DEFAULT 0,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+""")
+
+
+# ================= CUSTOMERS TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS customers (
+    user_id BIGINT PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    last_name TEXT,
+    real_name TEXT,
+    preferred_name TEXT,
+    preferred_name_consent BOOLEAN DEFAULT FALSE,
+    preferred_language VARCHAR(20) DEFAULT 'ha',
+    detected_language VARCHAR(20) DEFAULT 'ha',
+    language_mode VARCHAR(20) DEFAULT 'AUTO',
+    language_updated_at TIMESTAMPTZ,
+    first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+    last_interaction_at TIMESTAMPTZ,
+    last_session_started_at TIMESTAMPTZ,
+    last_session_ended_at TIMESTAMPTZ,
+    total_messages BIGINT DEFAULT 0,
+    is_blocked BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+""")
+
+
+# ================= TASKS TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id BIGINT NOT NULL
+        REFERENCES customers(user_id)
+        ON DELETE CASCADE,
+    task_type VARCHAR(100) NOT NULL,
+    status VARCHAR(30) DEFAULT 'pending',
+    priority INTEGER DEFAULT 5,
+    assigned_worker TEXT
+        REFERENCES workers(worker_id)
+        ON DELETE SET NULL,
+    payload JSONB DEFAULT '{}'::jsonb,
+    result_json JSONB DEFAULT '{}'::jsonb,
+    error_message TEXT,
+    attempts INTEGER DEFAULT 0,
+    max_attempts INTEGER DEFAULT 5,
+    lease_until TIMESTAMPTZ,
+    heartbeat_at TIMESTAMPTZ,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+""")
+
+
+# ================= CHAT MESSAGES TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL
+        REFERENCES customers(user_id)
+        ON DELETE CASCADE,
+    task_id UUID
+        REFERENCES tasks(task_id)
+        ON DELETE SET NULL,
+    telegram_chat_id BIGINT,
+    telegram_message_id BIGINT,
+    reply_to_message_id BIGINT,
+    direction VARCHAR(20) NOT NULL,
+    sender_type VARCHAR(20) NOT NULL,
+    message_type VARCHAR(50) DEFAULT 'text',
+    content TEXT,
+    file_id TEXT,
+    file_unique_id TEXT,
+    file_name TEXT,
+    mime_type TEXT,
+    file_size BIGINT,
+    storage_channel_id BIGINT,
+    storage_message_id BIGINT,
+    language_code VARCHAR(20),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    expires_at TIMESTAMPTZ
+        DEFAULT (NOW() + INTERVAL '12 hours'),
+    telegram_deleted BOOLEAN DEFAULT FALSE,
+    deleted_at TIMESTAMPTZ
+)
+""")
+
+
+# ================= CHAT MESSAGES INDEXES =================
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_chat_messages_user
+ON chat_messages(user_id, created_at DESC)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_chat_messages_expiry
+ON chat_messages(expires_at)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_chat_messages_task
+ON chat_messages(task_id)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_chat_messages_telegram
+ON chat_messages(telegram_chat_id, telegram_message_id)
+""")
+
+
+# ================= TASKS INDEXES =================
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_tasks_status_priority
+ON tasks(status, priority DESC, created_at)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_tasks_worker
+ON tasks(assigned_worker, status)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_tasks_user
+ON tasks(user_id, created_at DESC)
+""")
+
+
+# ================= WORKERS INDEX =================
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_workers_status
+ON workers(status)
+""")
+
+
+# ================= CUSTOMERS INDEX =================
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_customers_last_interaction
+ON customers(last_interaction_at)
+""")
+
+
+# ================= MOVIES NAME TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS movies_name (
+    id BIGSERIAL PRIMARY KEY,
+    group_key TEXT UNIQUE NOT NULL,
+    original_title TEXT,
+    release_year INTEGER,
+    lead_actors TEXT
+)
+""")
+
+
+
+# =========================
+# BOT_ORDER TABLE
+# =========================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS bot_order (
+    id TEXT PRIMARY KEY,
+    user_id BIGINT,
+    movie_id INTEGER,
+    item_id INTEGER,
+    amount INTEGER,
+    paid INTEGER DEFAULT 0,
+    pay_ref TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    type VARCHAR(20) DEFAULT 'film',
+
+    -- AI TASK CONNECTION
+    task_id UUID,
+
+    -- SELECTED MOVIE INFORMATION
+    group_key TEXT,
+    selected_movie_title TEXT,
+    selected_movie_year INTEGER,
+
+    -- MOVIE CHECKER MESSAGE INFORMATION
+    checker_chat_id BIGINT,
+    checker_message_id BIGINT
+)
+""")
+
+
+# =========================
+# ADD NEW COLUMNS TO EXISTING TABLE
+# =========================
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS task_id UUID
+""")
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS group_key TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS selected_movie_title TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS selected_movie_year INTEGER
+""")
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS checker_chat_id BIGINT
+""")
+
+chat_cur.execute("""
+ALTER TABLE bot_order
+ADD COLUMN IF NOT EXISTS checker_message_id BIGINT
+""")
+
+
+
+# =========================
+# BOT_ORDER_ITEMS TABLE
+# =========================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS bot_order_items (
+    id BIGSERIAL PRIMARY KEY,
+
+    order_id TEXT NOT NULL
+        REFERENCES bot_order(id)
+        ON DELETE CASCADE,
+
+    item_id INTEGER NOT NULL,
+
+    file_id TEXT,
+
+    file_name TEXT,
+
+    price INTEGER DEFAULT 0,
+
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    UNIQUE(order_id, item_id)
+)
+""")
+
+
+# ================= SAVE ALL CHAT TABLES =================
+
+chat_conn.commit()
+
+chat_cur.close()
+chat_conn.close()
+
+print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
+
+
+
 
 
 # =========================
@@ -856,6 +1387,28 @@ admin_states = {}
 active_links = {}
 # --- Admins configuration ---
 ADMINS = [6603268127]
+MOVIES_NAME = -1005672878790
+MOVIE_CHECKER = -1005720534930
+
+
+ADMIN_SHORT = -1006071517884
+AI_NOTIFICATION = -1006020936348 
+
+# Chats where this system must remain silent.
+DONT_TALK = (
+    100054484884,
+    -1003656360408,
+)
+
+# Channel/group for adult-content reports.
+AD_REPORT = -1004433789999
+
+# Wannan shi ne GROUP ID din da ake tura short videos
+CLIP_CHANNEL_VIDEO = -1004449824546
+
+GROUP_MEMBER = "https://t.me/+0vrVTDXxXx82Mzk8"
+
+
 
 # ========= CONFIG =========
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -1118,6 +1671,9 @@ def send_feedback_prompt(user_id, order_id):
     except Exception as e:
         print("FEEDBACK SEND ERROR:", e)
 
+
+
+
 import html
 
 def clean_html(text):
@@ -1202,6 +1758,25 @@ def flutterwave_webhook():
                 wallet_conn.close()
                 cur.close()
                 conn.close()
+
+                # ================= AI ORDER FALLBACK =================
+                # Ana kiran mataimaki ne kawai idan babu order a orders
+                # kuma babu deposit a wallet_deposits.
+                ai_order_handler = globals().get("handle_ai_order_payment")
+                if callable(ai_order_handler):
+                    try:
+                        ai_handled = ai_order_handler(
+                            order_id=order_id,
+                            raw_reference=raw_reference,
+                            paid_amount=paid_amount,
+                            currency=currency,
+                            payload=data
+                        )
+                        if ai_handled:
+                            return "OK", 200
+                    except Exception as ai_error:
+                        print(f"AI Order Webhook Handler Error: {ai_error}")
+
                 return "Order not found", 200
 
             user_id, expected_amount, status = dep
@@ -1403,34 +1978,18 @@ Use the button below to open your wallet.
         # ================== FILM ORDER =======================
         # =====================================================
         if order_type == "film":
-            print(f"🐞 [DEBUG FILM]: Fara sarrafa film order_id: {order_id} na user: {user_id}")
-            try:
-                cur.execute(
-                    """
-                    SELECT i.title, i.group_key, COALESCE(i.cashback_amount, 0)
-                    FROM order_items oi
-                    JOIN items i ON i.id = oi.item_id
-                    WHERE oi.order_id=%s
-                    """,
-                    (order_id,)
-                )
-                rows = cur.fetchall()
-            except Exception as db_err:
-                print(f"❌ [DEBUG DB ERROR]: {db_err}")
-                if ADMIN_ID:
-                    try:
-                        bot.send_message(ADMIN_ID, f"🚨 DB ERROR (Items Select):\n<code>{db_err}</code>", parse_mode="HTML")
-                    except:
-                        pass
-                raise db_err
+            cur.execute(
+                """
+                SELECT i.title, i.group_key, COALESCE(i.cashback_amount, 0)
+                FROM order_items oi
+                JOIN items i ON i.id = oi.item_id
+                WHERE oi.order_id=%s
+                """,
+                (order_id,)
+            )
+            rows = cur.fetchall()
 
             if not rows:
-                print(f"⚠️ [DEBUG FILM]: Babu items a cikin order_id: {order_id}")
-                if ADMIN_ID:
-                    try:
-                        bot.send_message(ADMIN_ID, f"⚠️ Empty order items for ID: <code>{order_id}</code>", parse_mode="HTML")
-                    except:
-                        pass
                 cur.close()
                 conn.close()
                 return "Empty order", 200
@@ -1467,131 +2026,97 @@ Use the button below to open your wallet.
                 is_custom_cashback = False
 
             if cashback > 0:
-                try:
-                    wallet_conn = get_wallet_conn()
-                    wallet_cur = wallet_conn.cursor()
+                wallet_conn = get_wallet_conn()
+                wallet_cur = wallet_conn.cursor()
 
-                    wallet_cur.execute(
-                        """
-                        INSERT INTO wallet_balance (user_id, balance)
-                        VALUES (%s,%s)
-                        ON CONFLICT (user_id)
-                        DO UPDATE SET
-                        balance = wallet_balance.balance + EXCLUDED.balance,
-                        updated_at = NOW()
-                        """,
-                        (user_id, cashback)
+                wallet_cur.execute(
+                    """
+                    INSERT INTO wallet_balance (user_id, balance)
+                    VALUES (%s,%s)
+                    ON CONFLICT (user_id)
+                    DO UPDATE SET
+                    balance = wallet_balance.balance + EXCLUDED.balance,
+                    updated_at = NOW()
+                    """,
+                    (user_id, cashback)
+                )
+
+                wallet_cur.execute(
+                    """
+                    INSERT INTO wallet_transactions
+                    (user_id, amount, type, reference, description)
+                    VALUES (%s,%s,'cashback',%s,'Movie Cashback Reward')
+                    """,
+                    (user_id, cashback, order_id)
+                )
+
+                wallet_cur.execute(
+                    """
+                    SELECT balance FROM wallet_balance WHERE user_id=%s
+                    """,
+                    (user_id,)
+                )
+                user_balance_row = wallet_cur.fetchone()
+                user_wallet_balance = user_balance_row[0] if user_balance_row else 0
+
+                wallet_conn.commit()
+                wallet_cur.close()
+                wallet_conn.close()
+
+                cb_kb = InlineKeyboardMarkup()
+                cb_kb.add(
+                    InlineKeyboardButton(
+                        "💼 View Wallet", 
+                        callback_data=f"view_cb_bal:{user_wallet_balance}",
+                        style="primary"
                     )
+                )
 
-                    wallet_cur.execute(
-                        """
-                        INSERT INTO wallet_transactions
-                        (user_id, amount, type, reference, description)
-                        VALUES (%s,%s,'cashback',%s,'Movie Cashback Reward')
-                        """,
-                        (user_id, cashback, order_id)
-                    )
+                cb_text = (
+                    f"🎁 <b>Cashback Reward</b>🎉\n\n"
+                    f"Wallet ID: <code>{user_id}</code>\n"
+                    f"You received ₦{cashback} cashback,\n"
+                    f"View your wallet to see available balance"
+                )
 
-                    wallet_cur.execute(
-                        """
-                        SELECT balance FROM wallet_balance WHERE user_id=%s
-                        """,
-                        (user_id,)
-                    )
-                    user_balance_row = wallet_cur.fetchone()
-                    user_wallet_balance = user_balance_row[0] if user_balance_row else 0
+                bot.send_message(user_id, cb_text, parse_mode="HTML", reply_markup=cb_kb)
 
-                    wallet_conn.commit()
-                    wallet_cur.close()
-                    wallet_conn.close()
-                    print(f"🐞 [DEBUG CASHBACK]: An tura ₦{cashback} ga user {user_id}")
-                except Exception as cb_db_err:
-                    print(f"❌ [DEBUG CASHBACK DB ERROR]: {cb_db_err}")
-                    if ADMIN_ID:
-                        try:
-                            bot.send_message(ADMIN_ID, f"🚨 Cashback DB Error:\n<code>{cb_db_err}</code>", parse_mode="HTML")
-                        except:
-                            pass
-
-                try:
-                    cb_kb = InlineKeyboardMarkup()
-                    cb_kb.add(
-                        InlineKeyboardButton(
-                            "💼 View Wallet", 
-                            callback_data=f"view_cb_bal:{user_wallet_balance}",
-                            style="primary"
-                        )
-                    )
-
-                    cb_text = (
-                        f"🎁 <b>Cashback Reward</b>🎉\n\n"
-                        f"Wallet ID: <code>{user_id}</code>\n"
-                        f"You received ₦{cashback} cashback,\n"
-                        f"View your wallet to see available balance"
-                    )
-
-                    bot.send_message(user_id, cb_text, parse_mode="HTML", reply_markup=cb_kb)
-                    print(f"🐞 [DEBUG TG CASHBACK]: An aika sakon cashback nasara zuwa ga user {user_id}")
-                except Exception as cb_tg_err:
-                    print(f"❌ [DEBUG TG CASHBACK ERROR]: {cb_tg_err}")
-                    if ADMIN_ID:
-                        try:
-                            bot.send_message(ADMIN_ID, f"🚨 Telegram Cashback Msg Error:\n<code>{cb_tg_err}</code>", parse_mode="HTML")
-                        except:
-                            pass
-
-            try:
-                conn.commit()
-            except Exception as commit_err:
-                print(f"❌ [DEBUG COMMIT ERROR]: {commit_err}")
-                if ADMIN_ID:
-                    try:
-                        bot.send_message(ADMIN_ID, f"🚨 Main DB Commit Error:\n<code>{commit_err}</code>", parse_mode="HTML")
-                    except:
-                        pass
+            conn.commit()
+            cur.close()
+            conn.close()
 
             # ================= SABON TSARIN SAKON PAYMENT SUCCESSFUL =================
-            try:
-                kb = InlineKeyboardMarkup()
-                kb.add(
-                    InlineKeyboardButton(
-                        "⬇️ DOWNLOAD NOW",
-                        callback_data=f"deliver:{order_id}",
-                        style="success"
-                    )
+            kb = InlineKeyboardMarkup()
+            kb.add(
+                InlineKeyboardButton(
+                    "⬇️ DOWNLOAD NOW",
+                    callback_data=f"deliver:{order_id}",
+                    style="success"
                 )
+            )
 
-                success_text = (
-                    f"🎉 <b>PAYMENT SUCCESSFUL!</b>\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"Mun Gode {safe_full_name}\n\n"
-                    f"🎬 <b>Film:</b> {safe_titles_text}\n"
-                    f"💵 <b>Amount Paid:</b> ₦{paid_amount}\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"🎁 <b>Cashback Earned:</b> ₦{cashback}\n\n"
-                    f"✅ Biyan ya kammala! 😊\n"
-                    f"Danna DOWNLOAD domin sauke fim din\n"
-                    f"👇👇👇"
-                )
+            success_text = (
+                f"🎉 <b>PAYMENT SUCCESSFUL!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"Mun Gode {safe_full_name}\n\n"
+                f"🎬 <b>Film:</b> {safe_titles_text}\n"
+                f"💵 <b>Amount Paid:</b> ₦{paid_amount}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"🎁 <b>Cashback Earned:</b> ₦{cashback}\n\n"
+                f"✅ Biyan ya kammala! 😊\n"
+                f"Danna DOWNLOAD domin sauke fim din\n"
+                f"👇👇👇"
+            )
 
-                bot.send_message(user_id, success_text, parse_mode="HTML", reply_markup=kb)
-                print(f"🐞 [DEBUG TG DOWNLOAD]: An aika sakon DOWNLOAD NOW button zuwa ga user {user_id}")
-            except Exception as dl_err:
-                print(f"❌ [DEBUG TG DOWNLOAD ERROR]: {dl_err}")
-                if ADMIN_ID:
-                    try:
-                        bot.send_message(ADMIN_ID, f"🚨 DOWNLOAD BUTTON SEND ERROR (Order {order_id}):\n<code>{dl_err}</code>", parse_mode="HTML")
-                    except:
-                        pass
+            bot.send_message(user_id, success_text, parse_mode="HTML", reply_markup=kb)
 
             if PAYMENT_NOTIFY_GROUP:
-                try:
-                    from datetime import datetime, timedelta
-                    now = (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+                from datetime import datetime, timedelta
+                now = (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
 
-                    bot.send_message(
-                        PAYMENT_NOTIFY_GROUP,
-                        f"""✅ <b>NEW PAYMENT RECEIVED</b>
+                bot.send_message(
+                    PAYMENT_NOTIFY_GROUP,
+                    f"""✅ <b>NEW PAYMENT RECEIVED</b>
 
 👤 <b>Name:</b> {safe_full_name}
 🔗 <b>Username:</b> {safe_tg_username}
@@ -1603,19 +2128,9 @@ Use the button below to open your wallet.
 💰 <b>Amount:</b> ₦{paid_amount}
 ⏰ <b>Time:</b> {now}
 """,
-                        parse_mode="HTML"
-                    )
-                    print(f"🐞 [DEBUG NOTIFY GROUP]: An aika sanarwa zuwa Payment Notify Group na order: {order_id}")
-                except Exception as notify_err:
-                    print(f"❌ [DEBUG NOTIFY GROUP ERROR]: {notify_err}")
-                    if ADMIN_ID:
-                        try:
-                            bot.send_message(ADMIN_ID, f"🚨 NOTIFY GROUP ERROR (Order {order_id}):\n<code>{notify_err}</code>", parse_mode="HTML")
-                        except:
-                            pass
+                    parse_mode="HTML"
+                )
 
-            cur.close()
-            conn.close()
             return "OK", 200
 
         # =====================================================
@@ -1781,14 +2296,8 @@ Na gode da kasancewa tare da mu 🙏""",
         return "OK", 200
 
     except Exception as e:
-        print(f"❌ WEBHOOK CRITICAL ERROR: {e}")
-        if ADMIN_ID:
-            try:
-                bot.send_message(ADMIN_ID, f"🚨 WEBHOOK CRITICAL ERROR:\n<code>{e}</code>", parse_mode="HTML")
-            except:
-                pass
+        print(f"Webhook Error: {e}")
         return "Internal Error", 500
-
 
 
 
@@ -1802,6 +2311,8621 @@ def telegram_webhook():
     )
     bot.process_new_updates([update])
     return "OK", 200
+
+
+
+# ============================================================
+# MOVIE ORIGINAL NAME RECOGNITION SYSTEM
+# COMPLETE CORRECTED VERSION
+#
+# MAIN DATABASE (READ ONLY):
+#   items
+#   series
+#
+# ALL CHAT DATABASE (WRITE ONLY):
+#   movies_name
+#
+# POSTER RELATION:
+#   series.file_id = items.file_id
+#
+# NO ALTER TABLE
+# NO INSERT / UPDATE / DELETE IN MAIN DATABASE
+# NO CHANGE TO ADD MOVIE
+# NO CHANGE TO FILM UPDATER
+# NO ORDER_ITEMS MODIFICATION
+# ============================================================
+
+import re
+import uuid
+import threading
+
+from telebot.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    InputMediaPhoto
+)
+
+
+# ============================================================
+# REQUIRED EXISTING VARIABLES
+# ============================================================
+#
+# bot
+# ADMINS
+# MOVIES_NAME
+# get_conn()
+# get_all_chat_db_conn()
+#
+# movies_name table:
+# group_key
+# original_title
+# release_year
+# lead_actors
+#
+# ============================================================
+
+
+# ============================================================
+# GLOBAL MEMORY
+# ============================================================
+
+MOVIES_NAME_BATCH = []
+
+MOVIES_NAME_PROCESSING = False
+
+MOVIES_NAME_LOCK = threading.RLock()
+
+MOVIES_NAME_ACTIVE = {}
+
+
+# ============================================================
+# NORMALIZE TITLE
+# CASE AND EXTRA SPACES ARE IGNORED.
+# LETTERS AND PUNCTUATION MUST MATCH.
+# ============================================================
+
+def movies_name_normalize(value):
+
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value or "").strip()
+    ).casefold()
+
+
+# ============================================================
+# CHANNEL / ADMIN SECURITY
+# ============================================================
+
+def movies_name_is_admin(message):
+
+    sender = getattr(
+        message,
+        "from_user",
+        None
+    )
+
+    if sender and sender.id in ADMINS:
+        return True
+
+    sender_chat = getattr(
+        message,
+        "sender_chat",
+        None
+    )
+
+    # Telegram may hide the individual publisher
+    # of a channel post.
+    #
+    # Only trusted admins should have permission
+    # to publish in this private channel.
+
+    if (
+        sender_chat
+        and sender_chat.id == MOVIES_NAME
+    ):
+        return True
+
+    return False
+
+
+# ============================================================
+# PARSE MOVIE CAPTION
+#
+# FIRST LINE:
+#   ADMIN TITLE
+#
+# OPTIONAL LINES BEFORE ORIGINAL TITLE:
+#   LEAD ACTORS
+#
+# REQUIRED:
+#   ORIGINAL TITLE - YEAR
+#
+# OPTIONAL AFTER YEAR:
+#   PRICE / OTHER TEXT
+#
+# UPDATE:
+#   MUST BE FINAL NON-EMPTY LINE
+# ============================================================
+
+def movies_name_parse(text):
+
+    lines = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip()
+    ]
+
+    if len(lines) < 2:
+        return None
+
+    update_mode = False
+
+    # UPDATE only works when it is the last line.
+
+    if lines[-1].casefold() == "update":
+
+        update_mode = True
+        lines.pop()
+
+    if len(lines) < 2:
+        return None
+
+    admin_title = lines[0]
+
+    if not admin_title:
+        return None
+
+    year_pattern = re.compile(
+        r"^(.+?)\s*-\s*((?:18|19|20|21)\d{2})$"
+    )
+
+    original_title = None
+    release_year = None
+    original_index = None
+
+    for index in range(1, len(lines)):
+
+        match = year_pattern.match(
+            lines[index]
+        )
+
+        if match:
+
+            original_title = match.group(1).strip()
+
+            release_year = int(match.group(2))
+
+            original_index = index
+
+            break
+
+    if not original_title or not release_year:
+        return None
+
+    # Lines before original title are actors.
+    # Price and other lines after the year are ignored.
+
+    actor_lines = lines[1:original_index]
+
+    lead_actors = (
+        "\n".join(actor_lines).strip()
+        if actor_lines
+        else None
+    )
+
+    return {
+
+        "admin_title": admin_title,
+
+        "original_title": original_title,
+
+        "release_year": release_year,
+
+        "lead_actors": lead_actors,
+
+        "update_mode": update_mode
+
+    }
+
+
+# ============================================================
+# FIND EXACT MOVIE AND POSTER
+#
+# READ ONLY:
+#   items
+#   series
+#
+# POSTER:
+#   series.file_id = items.file_id
+#
+# SAME GROUP KEY = ONE MOVIE
+# DIFFERENT GROUP KEYS = DIFFERENT MOVIES
+# ============================================================
+
+def movies_name_find_candidates(admin_title):
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_conn()
+        cur = conn.cursor()
+
+        normalized_title = movies_name_normalize(
+            admin_title
+        )
+
+        cur.execute(
+            """
+            SELECT
+                i.id,
+                i.group_key,
+                i.title,
+                s.poster_file_id
+
+            FROM items i
+
+            LEFT JOIN series s
+                ON s.file_id = i.file_id
+
+            WHERE
+                LOWER(
+                    REGEXP_REPLACE(
+                        BTRIM(i.title),
+                        '[[:space:]]+',
+                        ' ',
+                        'g'
+                    )
+                ) = LOWER(%s)
+
+            ORDER BY i.id ASC
+            """,
+            (normalized_title,)
+        )
+
+        rows = cur.fetchall()
+
+        if not rows:
+
+            return {
+                "status": "not_found",
+                "candidates": []
+            }
+
+        groups = {}
+
+        missing_group_key = False
+
+        for (
+            item_id,
+            group_key,
+            db_title,
+            poster_file_id
+        ) in rows:
+
+            # Final exact comparison.
+
+            if (
+                movies_name_normalize(db_title)
+                != normalized_title
+            ):
+                continue
+
+            if (
+                not group_key
+                or not str(group_key).strip()
+            ):
+
+                missing_group_key = True
+                continue
+
+            key = str(group_key)
+
+            if key not in groups:
+
+                groups[key] = {
+
+                    "group_key": key,
+
+                    "title": db_title,
+
+                    "poster_file_id": poster_file_id,
+
+                    "item_ids": [item_id]
+
+                }
+
+            else:
+
+                if item_id not in groups[key]["item_ids"]:
+
+                    groups[key]["item_ids"].append(
+                        item_id
+                    )
+
+                if (
+                    not groups[key]["poster_file_id"]
+                    and poster_file_id
+                ):
+
+                    groups[key]["poster_file_id"] = (
+                        poster_file_id
+                    )
+
+        # Do not guess when matching items
+        # have missing group keys.
+
+        if missing_group_key:
+
+            return {
+
+                "status": "missing_group_key",
+
+                "candidates": []
+
+            }
+
+        candidates = list(groups.values())
+
+        if not candidates:
+
+            return {
+
+                "status": "not_found",
+
+                "candidates": []
+
+            }
+
+        if len(candidates) > 1:
+
+            return {
+
+                "status": "duplicate",
+
+                "candidates": candidates,
+
+                "count": len(candidates)
+
+            }
+
+        return {
+
+            "status": "success",
+
+            "group_key": candidates[0]["group_key"],
+
+            "candidates": candidates
+
+        }
+
+    except Exception as e:
+
+        print(
+            "❌ ITEMS / SERIES SEARCH ERROR:",
+            repr(e)
+        )
+
+        return {
+
+            "status": "database_error",
+
+            "candidates": [],
+
+            "error": str(e)
+
+        }
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# SAVE / UPDATE MOVIES_NAME
+#
+# INSERT:
+#   ONLY WHEN UPDATE IS ABSENT
+#   EXISTING RECORD IS REJECTED
+#
+# UPDATE:
+#   ONLY WHEN FINAL UPDATE MARKER EXISTS
+#   EXISTING RECORD MUST BE FOUND
+#
+# OLD ACTORS ARE PRESERVED IF OMITTED
+# ============================================================
+
+def movies_name_save(
+    group_key,
+    original_title,
+    release_year,
+    lead_actors,
+    update_mode=False
+):
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+
+        # ================= UPDATE MODE =================
+
+        if update_mode:
+
+            cur.execute(
+                """
+                UPDATE movies_name
+
+                SET
+                    original_title = %s,
+
+                    release_year = %s,
+
+                    lead_actors = COALESCE(
+                        %s,
+                        lead_actors
+                    )
+
+                WHERE group_key = %s
+
+                RETURNING group_key
+                """,
+                (
+                    original_title,
+                    release_year,
+                    lead_actors,
+                    group_key
+                )
+            )
+
+            updated = cur.fetchone()
+
+            if not updated:
+
+                conn.rollback()
+
+                return {
+                    "status": "update_not_found"
+                }
+
+            conn.commit()
+
+            return {
+                "status": "updated"
+            }
+
+        # ================= INSERT MODE =================
+
+        cur.execute(
+            """
+            INSERT INTO movies_name (
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+
+            VALUES (%s, %s, %s, %s)
+
+            ON CONFLICT (group_key)
+            DO NOTHING
+
+            RETURNING group_key
+            """,
+            (
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+        )
+
+        inserted = cur.fetchone()
+
+        if not inserted:
+
+            conn.rollback()
+
+            return {
+                "status": "already_exists"
+            }
+
+        conn.commit()
+
+        return {
+            "status": "inserted"
+        }
+
+    except Exception as e:
+
+        if conn:
+            conn.rollback()
+
+        print(
+            "❌ MOVIES_NAME SAVE ERROR:",
+            repr(e)
+        )
+
+        return {
+
+            "status": "database_error",
+
+            "error": str(e)
+
+        }
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# PROCESS SELECTED MOVIE
+# ============================================================
+
+def movies_name_process_selected(
+    item,
+    movie_data,
+    group_key
+):
+
+    result = movies_name_save(
+
+        group_key=group_key,
+
+        original_title=movie_data["original_title"],
+
+        release_year=movie_data["release_year"],
+
+        lead_actors=movie_data["lead_actors"],
+
+        update_mode=movie_data["update_mode"]
+
+    )
+
+    status = result["status"]
+
+    if status == "inserted":
+
+        action = "INSERTED"
+
+    elif status == "updated":
+
+        action = "UPDATED"
+
+    elif status == "already_exists":
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "DUPLICATE RECORD.\n"
+                "This group_key already exists.\n"
+                "Nothing was changed.\n"
+                "Use UPDATE as the final caption line."
+            )
+
+        }
+
+    elif status == "update_not_found":
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "UPDATE REJECTED.\n"
+                "No existing movies_name record was found.\n"
+                "No new record was created."
+            )
+
+        }
+
+    else:
+
+        return {
+
+            "success": False,
+
+            "reason": (
+                "DATABASE ERROR:\n"
+                + result.get("error", "Unknown error")
+            )
+
+        }
+
+    return {
+
+        "success": True,
+
+        "action": action,
+
+        "group_key": group_key,
+
+        "admin_title": movie_data["admin_title"]
+
+    }
+
+
+# ============================================================
+# ERROR REPORT
+# ============================================================
+
+def movies_name_send_error(item, index, reason):
+
+    try:
+
+        caption = (
+            f"❌ MOVIE ERROR\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"Item: {index}\n\n"
+            f"Reason:\n{reason}"
+        )
+
+        photo = item.get("photo_file_id")
+
+        if photo:
+
+            bot.send_photo(
+
+                MOVIES_NAME,
+
+                photo,
+
+                caption=caption,
+
+                parse_mode=None
+
+            )
+
+        else:
+
+            bot.send_message(
+
+                MOVIES_NAME,
+
+                caption + "\n\n" + item.get(
+                    "text",
+                    ""
+                )[:1500],
+
+                parse_mode=None
+
+            )
+
+    except Exception as e:
+
+        print(
+            "❌ ERROR REPORT FAILED:",
+            repr(e)
+        )
+
+
+# ============================================================
+# PROGRESS
+# ============================================================
+
+def movies_name_update_progress(active):
+
+    try:
+
+        bot.edit_message_text(
+
+            f"⏳ Work done "
+            f"{active['index']}/{active['total']}",
+
+            MOVIES_NAME,
+
+            active["progress_message_id"],
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "⚠️ PROGRESS UPDATE ERROR:",
+            repr(e)
+        )
+
+
+# ============================================================
+# KEYBOARD
+#
+# ROW 1: YES | NEXT
+# ROW 2: BACK | NO
+# ============================================================
+
+def movies_name_selection_keyboard(token):
+
+    kb = InlineKeyboardMarkup()
+
+    kb.row(
+
+        InlineKeyboardButton(
+            "Yes ✅",
+            callback_data=f"mn:yes:{token}"
+        ),
+
+        InlineKeyboardButton(
+            "Next ➡️",
+            callback_data=f"mn:next:{token}"
+        )
+
+    )
+
+    kb.row(
+
+        InlineKeyboardButton(
+            "↖️ Back",
+            callback_data=f"mn:back:{token}"
+        ),
+
+        InlineKeyboardButton(
+            "No ❌",
+            callback_data=f"mn:no:{token}"
+        )
+
+    )
+
+    return kb
+
+
+# ============================================================
+# SHOW POSTER / CANDIDATE
+# ============================================================
+
+def movies_name_show_candidate(active):
+
+    candidates = active["candidates"]
+
+    page = active["page"]
+
+    candidate = candidates[page]
+
+    total = len(candidates)
+
+    caption = (
+
+        "⚠️ AN SAMU FINA-FINAI MASU SUNA IRI DAYA\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+
+        f"Admin title: {active['movie_data']['admin_title']}\n\n"
+
+        f"Candidate: {page + 1}/{total}\n\n"
+
+        f"Group Key:\n{candidate['group_key']}\n\n"
+
+        "Shin wannan ne fim ɗin da kake nufi?\n\n"
+
+        "Yes = Zaɓi wannan fim\n"
+        "Next = Fim na gaba\n"
+        "Back = Fim na baya\n"
+        "No = Soke dukkan batch ɗin"
+
+    )
+
+    keyboard = movies_name_selection_keyboard(
+        active["token"]
+    )
+
+    photo = candidate.get("poster_file_id")
+
+    old_message_id = active.get(
+        "selection_message_id"
+    )
+
+    # ================= POSTER AVAILABLE =================
+
+    if photo:
+
+        if old_message_id:
+
+            try:
+
+                bot.edit_message_media(
+
+                    media=InputMediaPhoto(
+                        media=photo,
+                        caption=caption
+                    ),
+
+                    chat_id=MOVIES_NAME,
+
+                    message_id=old_message_id,
+
+                    reply_markup=keyboard
+
+                )
+
+                return
+
+            except Exception as e:
+
+                print(
+                    "⚠️ POSTER EDIT ERROR:",
+                    repr(e)
+                )
+
+                try:
+
+                    bot.delete_message(
+                        MOVIES_NAME,
+                        old_message_id
+                    )
+
+                except:
+                    pass
+
+        msg = bot.send_photo(
+
+            MOVIES_NAME,
+
+            photo,
+
+            caption=caption,
+
+            parse_mode=None,
+
+            reply_markup=keyboard
+
+        )
+
+    # ================= POSTER NOT AVAILABLE =================
+
+    else:
+
+        text = (
+            caption
+            + "\n\n⚠️ Ba a samu poster ta series.file_id ba."
+            + "\nBa za a iya tabbatar da wannan fim ta hoto ba."
+        )
+
+        if old_message_id:
+
+            try:
+
+                bot.edit_message_text(
+
+                    text,
+
+                    MOVIES_NAME,
+
+                    old_message_id,
+
+                    reply_markup=keyboard,
+
+                    parse_mode=None
+
+                )
+
+                return
+
+            except:
+                pass
+
+        msg = bot.send_message(
+
+            MOVIES_NAME,
+
+            text,
+
+            parse_mode=None,
+
+            reply_markup=keyboard
+
+        )
+
+    active["selection_message_id"] = msg.message_id
+
+
+# ============================================================
+# FINISH BATCH
+# ============================================================
+
+def movies_name_finish_batch(token):
+
+    global MOVIES_NAME_PROCESSING
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    try:
+
+        bot.send_message(
+
+            MOVIES_NAME,
+
+            (
+                "🏁 MOVIES BATCH COMPLETED\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📦 Total: {active['total']}\n"
+                f"✅ Successful: {active['successful']}\n"
+                f"🆕 New records: {active['inserted']}\n"
+                f"🔄 Updated records: {active['updated']}\n"
+                f"❌ Failed: {active['failed']}\n\n"
+                "All items have been processed."
+            ),
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "❌ FINAL REPORT ERROR:",
+            repr(e)
+        )
+
+    finally:
+
+        with MOVIES_NAME_LOCK:
+
+            MOVIES_NAME_ACTIVE.pop(token, None)
+
+            MOVIES_NAME_PROCESSING = False
+
+        print(
+            "✅ MOVIES BATCH FINISHED"
+        )
+
+
+# ============================================================
+# PROCESS NEXT ITEM IN BATCH
+# ============================================================
+
+def movies_name_process_next(token):
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    try:
+
+        while active["index"] < active["total"]:
+
+            if token not in MOVIES_NAME_ACTIVE:
+                return
+
+            index = active["index"]
+
+            item = active["batch"][index]
+
+            try:
+
+                # ================= PARSE =================
+
+                movie_data = movies_name_parse(
+                    item.get("text", "")
+                )
+
+                if not movie_data:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        (
+                            "INVALID CAPTION FORMAT.\n\n"
+                            "Expected:\n"
+                            "Admin title\n"
+                            "Optional actors\n"
+                            "Original title - YEAR\n"
+                            "Optional price / extra lines\n"
+                            "Optional final UPDATE"
+                        )
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                # ================= SEARCH MAIN DATABASE =================
+
+                match = movies_name_find_candidates(
+                    movie_data["admin_title"]
+                )
+
+                status = match["status"]
+
+                if status == "not_found":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "MOVIE NOT FOUND IN ITEMS. Exact title match failed."
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                if status == "missing_group_key":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "Matching item has a missing group_key. Saving rejected."
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                if status == "database_error":
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        "ITEMS / SERIES DATABASE ERROR:\n"
+                        + match.get("error", "")
+
+                    )
+
+                    active["index"] += 1
+
+                    movies_name_update_progress(active)
+
+                    continue
+
+                # ================= MULTIPLE GROUP KEYS =================
+
+                if status == "duplicate":
+
+                    active["current_item"] = item
+
+                    active["movie_data"] = movie_data
+
+                    active["candidates"] = match["candidates"]
+
+                    active["page"] = 0
+
+                    active["waiting_selection"] = True
+
+                    movies_name_show_candidate(active)
+
+                    print(
+                        "⚠️ ADMIN SELECTION REQUIRED:",
+                        movie_data["admin_title"]
+                    )
+
+                    return
+
+                # ================= ONE GROUP KEY =================
+
+                group_key = match["group_key"]
+
+                result = movies_name_process_selected(
+
+                    item,
+
+                    movie_data,
+
+                    group_key
+
+                )
+
+                if result["success"]:
+
+                    active["successful"] += 1
+
+                    if result["action"] == "INSERTED":
+
+                        active["inserted"] += 1
+
+                    elif result["action"] == "UPDATED":
+
+                        active["updated"] += 1
+
+                    print(
+                        "✅ MOVIE SAVED:",
+                        result["action"],
+                        group_key
+                    )
+
+                else:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        index + 1,
+
+                        result["reason"]
+
+                    )
+
+                active["index"] += 1
+
+                movies_name_update_progress(active)
+
+            except Exception as e:
+
+                active["failed"] += 1
+
+                movies_name_send_error(
+
+                    item,
+
+                    index + 1,
+
+                    "UNEXPECTED ERROR:\n" + repr(e)
+
+                )
+
+                active["index"] += 1
+
+                movies_name_update_progress(active)
+
+        movies_name_finish_batch(token)
+
+    except Exception as e:
+
+        print(
+            "🔥 BATCH PROCESSING ERROR:",
+            repr(e)
+        )
+
+        movies_name_finish_batch(token)
+
+
+# ============================================================
+# CANCEL ENTIRE BATCH
+# ============================================================
+
+def movies_name_cancel_batch(token):
+
+    global MOVIES_NAME_PROCESSING
+
+    active = MOVIES_NAME_ACTIVE.get(token)
+
+    if not active:
+        return
+
+    remaining = (
+        active["total"] - active["index"]
+    )
+
+    with MOVIES_NAME_LOCK:
+
+        MOVIES_NAME_ACTIVE.pop(token, None)
+
+        MOVIES_NAME_BATCH.clear()
+
+        MOVIES_NAME_PROCESSING = False
+
+    try:
+
+        bot.send_message(
+
+            MOVIES_NAME,
+
+            (
+                "🚫 MOVIES BATCH CANCELLED\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "Admin cancelled the operation.\n\n"
+                f"Remaining items discarded: {remaining}\n"
+                "No further processing will continue."
+            ),
+
+            parse_mode=None
+
+        )
+
+    except Exception as e:
+
+        print(
+            "❌ CANCEL MESSAGE ERROR:",
+            repr(e)
+        )
+
+    print(
+        "🚫 MOVIES BATCH CANCELLED"
+    )
+
+
+# ============================================================
+# CALLBACK HANDLER
+# YES / NEXT / BACK / NO
+# ============================================================
+
+@bot.callback_query_handler(
+    func=lambda c: (
+        c.data
+        and c.data.startswith("mn:")
+    )
+)
+def movies_name_selection_callback(c):
+
+    try:
+
+        # ================= ADMIN SECURITY =================
+
+        if c.from_user.id not in ADMINS:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "⛔ Ba ka da izinin yin wannan aikin.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        # ================= CHANNEL SECURITY =================
+
+        if (
+            not c.message
+            or c.message.chat.id != MOVIES_NAME
+        ):
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Invalid channel.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        parts = c.data.split(":")
+
+        if len(parts) != 3:
+            return
+
+        action = parts[1]
+
+        token = parts[2]
+
+        active = MOVIES_NAME_ACTIVE.get(token)
+
+        if not active:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Wannan aikin ya ƙare ko an soke shi.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        if not active.get("waiting_selection"):
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Babu zaɓin da ake jira.",
+
+                show_alert=True
+
+            )
+
+            return
+
+        # ================= NEXT =================
+
+        if action == "next":
+
+            if (
+                active["page"]
+                >= len(active["candidates"]) - 1
+            ):
+
+                bot.answer_callback_query(
+
+                    c.id,
+
+                    "❌ Babu wani fim a page din gaba!",
+
+                    show_alert=True
+
+                )
+
+                return
+
+            active["page"] += 1
+
+            movies_name_show_candidate(active)
+
+            bot.answer_callback_query(
+                c.id,
+                "An buɗe fim na gaba."
+            )
+
+            return
+
+        # ================= BACK =================
+
+        if action == "back":
+
+            if active["page"] <= 0:
+
+                bot.answer_callback_query(
+
+                    c.id,
+
+                    "❌ Babu wani fim a page din baya!",
+
+                    show_alert=True
+
+                )
+
+                return
+
+            active["page"] -= 1
+
+            movies_name_show_candidate(active)
+
+            bot.answer_callback_query(
+                c.id,
+                "An koma fim na baya."
+            )
+
+            return
+
+        # ================= NO =================
+
+        if action == "no":
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "An soke batch ɗin.",
+
+                show_alert=True
+
+            )
+
+            movies_name_cancel_batch(token)
+
+            return
+
+        # ================= YES =================
+
+        if action == "yes":
+
+            # Prevent double-clicks.
+
+            active["waiting_selection"] = False
+
+            candidate = active["candidates"][
+                active["page"]
+            ]
+
+            group_key = candidate["group_key"]
+
+            item = active["current_item"]
+
+            movie_data = active["movie_data"]
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "Ana adana fim ɗin da ka zaɓa..."
+
+            )
+
+            try:
+
+                result = movies_name_process_selected(
+
+                    item,
+
+                    movie_data,
+
+                    group_key
+
+                )
+
+                if result["success"]:
+
+                    active["successful"] += 1
+
+                    if result["action"] == "INSERTED":
+
+                        active["inserted"] += 1
+
+                    elif result["action"] == "UPDATED":
+
+                        active["updated"] += 1
+
+                    print(
+                        "✅ ADMIN SELECTED:",
+                        group_key
+                    )
+
+                else:
+
+                    active["failed"] += 1
+
+                    movies_name_send_error(
+
+                        item,
+
+                        active["index"] + 1,
+
+                        result["reason"]
+
+                    )
+
+            except Exception as e:
+
+                active["failed"] += 1
+
+                movies_name_send_error(
+
+                    item,
+
+                    active["index"] + 1,
+
+                    "SELECTION SAVE ERROR:\n" + repr(e)
+
+                )
+
+            # ================= NEXT BATCH ITEM =================
+
+            active["index"] += 1
+
+            active["current_item"] = None
+
+            active["movie_data"] = None
+
+            active["candidates"] = []
+
+            active["page"] = 0
+
+            active["selection_message_id"] = None
+
+            movies_name_update_progress(active)
+
+            threading.Thread(
+
+                target=movies_name_process_next,
+
+                args=(token,),
+
+                daemon=True
+
+            ).start()
+
+            return
+
+    except Exception as e:
+
+        print(
+            "🔥 MOVIES CALLBACK ERROR:",
+            repr(e)
+        )
+
+        try:
+
+            bot.answer_callback_query(
+
+                c.id,
+
+                "An samu kuskuren system.",
+
+                show_alert=True
+
+            )
+
+        except:
+            pass
+
+
+# ============================================================
+# PRIVATE CHANNEL HANDLER
+# PHOTO / TEXT COLLECTION
+# WAIT FOR DONE
+# ============================================================
+
+@bot.channel_post_handler(
+    content_types=["photo", "text"]
+)
+def movies_name_channel_handler(m):
+
+    global MOVIES_NAME_PROCESSING
+
+    try:
+
+        # ================= CHANNEL CHECK =================
+
+        if m.chat.id != MOVIES_NAME:
+            return
+
+        # ================= ADMIN CHECK =================
+
+        if not movies_name_is_admin(m):
+            return
+
+        # ================= READ INPUT =================
+
+        if m.content_type == "photo":
+
+            incoming_text = m.caption or ""
+
+            photo_file_id = m.photo[-1].file_id
+
+        elif m.content_type == "text":
+
+            incoming_text = m.text or ""
+
+            photo_file_id = None
+
+        else:
+            return
+
+        # ================= DONE COMMAND =================
+
+        if (
+            m.content_type == "text"
+            and incoming_text.strip().casefold() == "done"
+        ):
+
+            with MOVIES_NAME_LOCK:
+
+                if MOVIES_NAME_PROCESSING:
+
+                    bot.send_message(
+
+                        MOVIES_NAME,
+
+                        "⚠️ Another batch is currently processing.",
+
+                        parse_mode=None
+
+                    )
+
+                    return
+
+                if not MOVIES_NAME_BATCH:
+
+                    bot.send_message(
+
+                        MOVIES_NAME,
+
+                        "⚠️ No movies waiting for processing.",
+
+                        parse_mode=None
+
+                    )
+
+                    return
+
+                batch = list(MOVIES_NAME_BATCH)
+
+                MOVIES_NAME_BATCH.clear()
+
+                MOVIES_NAME_PROCESSING = True
+
+                token = uuid.uuid4().hex[:10]
+
+                progress = bot.send_message(
+
+                    MOVIES_NAME,
+
+                    f"⏳ Work done 0/{len(batch)}",
+
+                    parse_mode=None
+
+                )
+
+                MOVIES_NAME_ACTIVE[token] = {
+
+                    "token": token,
+
+                    "batch": batch,
+
+                    "index": 0,
+
+                    "total": len(batch),
+
+                    "successful": 0,
+
+                    "failed": 0,
+
+                    "inserted": 0,
+
+                    "updated": 0,
+
+                    "progress_message_id": progress.message_id,
+
+                    "waiting_selection": False,
+
+                    "current_item": None,
+
+                    "movie_data": None,
+
+                    "candidates": [],
+
+                    "page": 0,
+
+                    "selection_message_id": None
+
+                }
+
+            threading.Thread(
+
+                target=movies_name_process_next,
+
+                args=(token,),
+
+                daemon=True
+
+            ).start()
+
+            return
+
+        # ================= BLOCK WHILE PROCESSING =================
+
+        with MOVIES_NAME_LOCK:
+
+            if MOVIES_NAME_PROCESSING:
+
+                bot.send_message(
+
+                    MOVIES_NAME,
+
+                    "⚠️ Ana sarrafa batch na yanzu. Jira ya gama.",
+
+                    parse_mode=None
+
+                )
+
+                return
+
+            MOVIES_NAME_BATCH.append({
+
+                "message_id": m.message_id,
+
+                "photo_file_id": photo_file_id,
+
+                "text": incoming_text,
+
+                "content_type": m.content_type
+
+            })
+
+            current_total = len(
+                MOVIES_NAME_BATCH
+            )
+
+        # Silent collection until DONE.
+
+        print(
+            f"📥 MOVIES_NAME COLLECTED: {current_total}"
+        )
+
+    except Exception as e:
+
+        print(
+            "🔥 MOVIES_NAME CHANNEL HANDLER ERROR:",
+            repr(e)
+        )
+
+# ============================================================
+# END OF MOVIE ORIGINAL NAME SYSTEM
+# ============================================================
+
+
+
+
+
+
+
+
+# ============================================================
+# ALG AITA BOT — SINGLE COMBINED MODULE
+# SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
+# SECTION 2 (AT THE BOTTOM): MOVIE CHECKER + AI + ORDER SYSTEM
+# Debug notifications are disabled.
+# ============================================================
+
+# BOT 1 — VIDEO RECEIVER SYSTEM
+# PRIVATE DM ONLY
+# VIDEO ONLY — NO IMAGE SYSTEM YET
+# 50MB LIMIT
+# ADULT CONTENT CAPTION CHECK
+# DONT_TALK CHAT PROTECTION
+# ADMIN ADD-MOVIE SYSTEM PROTECTED
+# CLIP GROUP INVITE BUTTON
+# ============================================================
+
+import os
+import re
+import html
+import logging
+import threading
+
+from datetime import datetime, timezone
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+CLIP_MAX_SIZE = 50 * 1024 * 1024
+
+
+# Admin must remain unaffected by this system.
+CLIP_ADMIN_ID = int(ADMIN_ID)
+
+_CLIP_LINK_LOCK = threading.RLock()
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def clip_is_private_user(message):
+
+    if not message or not message.chat:
+        return False
+
+    if message.chat.id in DONT_TALK:
+        return False
+
+    if message.chat.type != "private":
+        return False
+
+    if not message.from_user:
+        return False
+
+    if message.from_user.is_bot:
+        return False
+
+    # Protect admin and existing admin handlers.
+    if int(message.from_user.id) == CLIP_ADMIN_ID:
+        return False
+
+    return True
+
+
+def clip_get_user_name(user):
+
+    parts = [
+        getattr(user, "first_name", "") or "",
+        getattr(user, "last_name", "") or ""
+    ]
+
+    return " ".join(
+        item.strip()
+        for item in parts
+        if item.strip()
+    ) or "Unknown"
+
+
+def clip_get_user_tag(user):
+
+    username = getattr(user, "username", None)
+
+    return f"@{username}" if username else "Babu username"
+
+
+def clip_get_video_info(message):
+
+    if message.video:
+
+        item = message.video
+
+        return {
+            "file_id": item.file_id,
+            "file_unique_id": item.file_unique_id,
+            "file_size": int(item.file_size or 0),
+            "file_name": None,
+            "mime_type": item.mime_type or "video/mp4",
+            "file_type": "video"
+        }
+
+    if message.document:
+
+        item = message.document
+
+        mime = (item.mime_type or "").lower()
+
+        if not mime.startswith("video/"):
+            return None
+
+        return {
+            "file_id": item.file_id,
+            "file_unique_id": item.file_unique_id,
+            "file_size": int(item.file_size or 0),
+            "file_name": item.file_name,
+            "mime_type": item.mime_type,
+            "file_type": "document_video"
+        }
+
+    return None
+
+
+def clip_format_size(size):
+
+    return f"{int(size or 0) / (1024 * 1024):.2f} MB"
+
+
+def clip_build_user_media_caption(user, original_caption=None, media_label="Media"):
+    """Build a Telegram media caption identifying the original DM sender."""
+    full_name = clip_get_user_name(user)
+    username = clip_get_user_tag(user)
+    caption = (
+        f"<b>{media_label} daga user</b>\n"
+        f"<b>Suna:</b> {html.escape(full_name)}\n"
+        f"<b>Username:</b> {html.escape(username)}\n"
+        f"<b>User ID:</b> <code>{int(user.id)}</code>"
+    )
+    if original_caption:
+        caption += f"\n\n<b>Caption na user:</b> {html.escape(str(original_caption))}"
+    return caption[:1024]
+
+
+# ============================================================
+# ADULT CONTENT CAPTION CHECK
+# ============================================================
+
+CLIP_ADULT_KEYWORDS = [
+
+    # English
+    "porn",
+    "pornography",
+    "xxx",
+    "sex film",
+    "sex video",
+    "adult video",
+    "adult movie",
+    "nude",
+    "nudity",
+    "erotic",
+    "hentai",
+    "sexual content",
+    "18+ adult",
+
+    # Hausa
+    "batsa",
+    "finafinan batsa",
+    "fim din batsa",
+    "bidiyon batsa",
+    "tsiraici",
+    "tsiraici",
+    "lalata",
+]
+
+
+def clip_is_adult_caption(caption):
+
+    caption = (caption or "").lower()
+
+    normalized = re.sub(
+        r"[\W_]+",
+        " ",
+        caption
+    )
+
+    for keyword in CLIP_ADULT_KEYWORDS:
+
+        keyword = keyword.lower()
+
+        if keyword in normalized:
+            return True
+
+    return False
+
+
+# ============================================================
+# REPORT ADULT CONTENT TO ADMIN REPORT CHANNEL
+# ============================================================
+
+def clip_send_adult_report(message, video_info):
+
+    user = message.from_user
+
+    full_name = clip_get_user_name(user)
+    username = clip_get_user_tag(user)
+
+    caption = (
+        "🚨 VIDEO CONTENT REPORT\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"User Full Name: {full_name}\n"
+        f"Username: {username}\n"
+        f"User ID: {user.id}\n"
+        f"Chat ID: {message.chat.id}\n"
+        f"Message ID: {message.message_id}\n"
+        f"Video Size: {clip_format_size(video_info['file_size'])}\n"
+        f"File Name: {video_info['file_name'] or 'Unknown'}\n"
+        f"File Unique ID: {video_info['file_unique_id']}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"User Caption:\n{message.caption or 'No caption'}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Report Time: {datetime.now(timezone.utc).isoformat()}"
+    )
+
+    try:
+
+        # Send the actual video with its report details.
+        bot.copy_message(
+            chat_id=AD_REPORT,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            caption=caption[:1024]
+        )
+
+    except Exception:
+
+        logging.exception(
+            "CLIP ADULT REPORT VIDEO COPY FAILED"
+        )
+
+        # Still send the report details if video copy fails.
+        bot.send_message(
+            AD_REPORT,
+            caption[:3900]
+        )
+
+
+# ============================================================
+# ADULT CONTENT RESPONSE
+# ============================================================
+
+def clip_reply_adult_content(message):
+
+    bot.reply_to(
+        message,
+        "Anan muna siyar da fina-finan da aka fassara zuwa harshen Hausa kawai.\n"
+        "Bamu da alaka da fina-finan batsa."
+    )
+
+
+# ============================================================
+# GET CLIP GROUP INVITE LINK
+# ============================================================
+
+def clip_create_group_invite(user_id):
+
+    with _CLIP_LINK_LOCK:
+
+        try:
+
+            invite = bot.create_chat_invite_link(
+                chat_id=CLIP_CHANNEL_VIDEO,
+                name=f"clip-user-{user_id}",
+                member_limit=1
+            )
+
+            return invite.invite_link
+
+        except Exception:
+
+            logging.exception(
+                "CLIP GROUP INVITE FAILED — USING GROUP_MEMBER"
+            )
+
+            return GROUP_MEMBER
+
+
+# ============================================================
+# SEND GROUP BUTTON TO USER
+# ============================================================
+
+def clip_send_group_button(message):
+
+    user_id = int(message.from_user.id)
+
+    invite_link = clip_create_group_invite(
+        user_id
+    )
+
+    keyboard = InlineKeyboardMarkup()
+
+    keyboard.add(
+        InlineKeyboardButton(
+            "🎬 SHIGA GROUP KA AIKA VIDEO",
+            url=invite_link,
+            style="primary"
+        )
+    )
+
+    bot.reply_to(
+        message,
+        "Wannan short video ka tura min shi a wannan group idan kana son Full dinsa\n"
+        "Zan binciko maka shi\n"
+        "Ga Group din nawa\n"
+        "👇👇👇👇👇",
+        reply_markup=keyboard
+    )
+
+
+# ============================================================
+# MAIN VIDEO RECEIVER
+# PRIVATE USERS ONLY
+# ============================================================
+
+# ============================================================
+# VIDEO CONFIRMATION GATE — VALIDATE FIRST, CREATE TASK ONLY ON EH
+# ============================================================
+
+_CLIP_VIDEO_CONFIRMATIONS = {}
+_CLIP_VIDEO_CONFIRM_LOCK = threading.RLock()
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda message: clip_is_private_user(message)
+)
+def bot1_clip_video_receiver(message):
+    video_info = group_clip_get_video(message)
+    if not video_info:
+        return
+
+    if video_info["file_size"] <= 0:
+        bot.reply_to(message, "❌ Ba a iya karanta girman bidiyon ba.")
+        return
+
+    if video_info["file_size"] > CLIP_MAX_SIZE:
+        bot.reply_to(
+            message,
+            "Kayi hakuri bidiyon daka turo yayi bazan sarraba bidiyon da ya hausa 50MB ba😔\n\n"
+            "Rage bidiyon ka turo minti kadan daga ciki😊\n\n"
+            "Sorry, the video you sent is larger than my 50MB limit.😔\n\n"
+            "Please trim it to a shorter clip and send it again.😊"
+        )
+        return
+
+    if group_clip_is_adult_caption(message.caption or ""):
+        try:
+            clip_send_adult_report(message, video_info)
+        except Exception:
+            logging.exception("PRIVATE ADULT VIDEO REPORT FAILED")
+        clip_reply_adult_content(message)
+        return
+
+    try:
+        if group_clip_pending_count(message.from_user.id) >= 10:
+            group_clip_send_pending_limit_notice(message)
+            return
+    except Exception:
+        logging.exception("VIDEO PENDING LIMIT PRE-CHECK FAILED")
+        bot.reply_to(message, "An samu matsala wajen duba pending orders. Ka sake gwadawa anjima.")
+        return
+
+    keyboard = InlineKeyboardMarkup()
+    keyboard.row(
+        InlineKeyboardButton("EH🎬", callback_data=f"clipvideo_yes:{message.message_id}", style="primary"),
+        InlineKeyboardButton("A'A❌", callback_data=f"clipvideo_no:{message.message_id}", style="success")
+    )
+    prompt = bot.reply_to(
+        message,
+        "Naga bidiyon da ka turo. Shin kana bukatar Full Complete dinsa ne?",
+        reply_markup=keyboard
+    )
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        _CLIP_VIDEO_CONFIRMATIONS[(int(message.from_user.id), int(message.message_id))] = {
+            "message": message,
+            "video_info": video_info,
+            "prompt_chat_id": int(prompt.chat.id),
+            "prompt_message_id": int(prompt.message_id),
+            "original_message_id": int(message.message_id),
+            "processing": False
+        }
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("clipvideo_yes:"))
+)
+def bot1_clip_video_yes_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        entry_key = (user_id, original_id)
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        if entry.get("processing"):
+            bot.answer_callback_query(call.id, "Ana sarrafa wannan aikin yanzu.", show_alert=True)
+            return
+        entry["processing"] = True
+
+    message = entry["message"]
+    video_info = entry["video_info"]
+    try:
+        # Preserve the existing relay -> acknowledgement -> task flow.
+        copied = bot.copy_message(
+            chat_id=CLIP_CHANNEL_VIDEO,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            caption=clip_build_user_media_caption(
+                message.from_user, message.caption, "VIDEO"
+            ),
+            parse_mode="HTML"
+        )
+        # Edit the existing question (already replying to the original video)
+        # into the established acknowledgement and remove the EH/A'A buttons.
+        ack_message = bot.edit_message_text(
+            "<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
+            "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            parse_mode="HTML",
+            reply_markup=None
+        )
+        task_id = group_clip_create_task(
+            message,
+            video_info,
+            ack_message,
+            source_chat_id=CLIP_CHANNEL_VIDEO,
+            source_message_id=int(copied.message_id)
+        )
+        if not task_id:
+            try:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
+            except Exception:
+                logging.exception("DUPLICATE COPIED GROUP VIDEO CLEANUP FAILED")
+            bot.send_message(message.chat.id, "An riga an karɓi wannan bidiyon. Don Allah kada ka sake turawa.")
+            return
+        with _CLIP_VIDEO_CONFIRM_LOCK:
+            _CLIP_VIDEO_CONFIRMATIONS.pop((user_id, original_id), None)
+        bot.answer_callback_query(call.id, "An karɓi bidiyon. Mun fara bincike.")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("VIDEO CONFIRM BUTTON REMOVAL FAILED")
+    except Exception:
+        logging.exception("CONFIRMED PRIVATE VIDEO TASK FLOW FAILED")
+        try:
+            bot.delete_message(message.chat.id, message.message_id)
+        except Exception:
+            logging.exception("CONFIRMED VIDEO FAILURE ORIGINAL DELETE FAILED")
+        try:
+            if "ack_message" in locals() and ack_message:
+                bot.delete_message(message.chat.id, ack_message.message_id)
+        except Exception:
+            logging.exception("CONFIRMED VIDEO FAILURE ACK DELETE FAILED")
+        try:
+            bot.send_message(
+                message.chat.id,
+                "An samu tangardar na’ura wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima kaɗan."
+            )
+        except Exception:
+            logging.exception("CONFIRMED VIDEO FAILURE NOTICE FAILED")
+        try:
+            if "copied" in locals() and copied:
+                bot.delete_message(CLIP_CHANNEL_VIDEO, int(copied.message_id))
+        except Exception:
+            logging.exception("CONFIRMED VIDEO ORPHAN COPY CLEANUP FAILED")
+        with _CLIP_VIDEO_CONFIRM_LOCK:
+            failed_entry = _CLIP_VIDEO_CONFIRMATIONS.get((user_id, original_id))
+            if failed_entry:
+                failed_entry["processing"] = False
+        bot.answer_callback_query(call.id, "An samu matsala. Ka sake gwadawa.", show_alert=True)
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("clipvideo_no:"))
+)
+def bot1_clip_video_no_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    with _CLIP_VIDEO_CONFIRM_LOCK:
+        entry_key = (user_id, original_id)
+        entry = _CLIP_VIDEO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        _CLIP_VIDEO_CONFIRMATIONS.pop(entry_key, None)
+    response = (
+        "Kayi Hakuri Umarnin da nake kai yanzu shine Dubawa customer gajeran video idan sun turo\n\n"
+        "Idan ba wannan ne nufin ka ba to ya fita a Hurumin aikina\n"
+        "Nagode Sai na sake jin ka🙏🥰"
+    )
+    try:
+        bot.edit_message_text(
+            response,
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            reply_markup=None
+        )
+        bot.answer_callback_query(call.id, "An karɓi zaɓinka.")
+    except Exception:
+        logging.exception("VIDEO DECLINE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika amsar. Ka sake gwadawa.", show_alert=True)
+
+
+# ============================================================
+# END OF FILE 1
+# Paste FILE 2 immediately below this file in the same Python module.
+# FILE 2 is a continuation of this file and uses its existing globals/helpers.
+# ============================================================
+
+
+# ============================================================
+# SECTION 2 — MOVIE CHECKER SYSTEM (KEPT AT THE BOTTOM)
+# ============================================================
+
+# ============================================================
+# AIfims.py — BOT 1 GROUP VIDEO + AI MOVIE MATCHING + ORDER
+# Uses the existing bot and existing database connection functions.
+# All Chat DB: customers, tasks, chat_messages, movies_name,
+#              bot_order, bot_order_items
+# Movie DB:    items (via get_conn())
+# ============================================================
+
+import os, re, json, time, uuid, html, random, logging, threading, unicodedata, traceback
+from datetime import datetime, timezone
+from telebot import types
+from telebot.types import ChatPermissions
+from psycopg2.extras import RealDictCursor
+
+# ============================================================
+# 1. CONFIGURATION — CHANGE THESE VALUES HERE WHENEVER NEEDED
+# ============================================================
+CLIP_CHANNEL_VIDEO = -1004449824546
+CLIP_ADMIN_ID = int(ADMIN_ID)
+CLIP_REPORT_ID = AD_REPORT
+
+# These are the Telegram group IDs from your main configuration.
+# You can change either ID here at any time without editing other functions.
+MOVIES_NAME = -1005672878790
+MOVIE_CHECKER = -1005720534930
+ADMIN_SHORT = -1006071517884
+
+CLIP_MAX_SIZE = 50 * 1024 * 1024
+CLIP_BAN_SECONDS = 24 * 60 * 60
+CLIP_USER_RESTRICTION_SECONDS = 2 * 60 * 60
+CLIP_RESULT_CHECK_INTERVAL = 15
+CLIP_RESULT_THREAD_STARTED = False
+_CLIP_RESULT_LOCK = threading.Lock()
+_CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
+# The result worker performs no database reads while idle. A newly committed
+# task wakes it; while work remains undelivered it checks for AI COMPLETE results.
+_CLIP_RESULT_WAKE_EVENT = threading.Event()
+
+
+def group_clip_wake_result_worker(task_id=None):
+    """Wake the result worker after a new AI task has been committed."""
+    try:
+        _CLIP_RESULT_WAKE_EVENT.set()
+        logging.info("BOT1 RESULT WORKER WOKEN task=%s", task_id or "unknown")
+    except Exception:
+        logging.exception("BOT1 RESULT WORKER WAKE FAILED task=%s", task_id or "unknown")
+
+
+def group_clip_has_undelivered_tasks():
+    """True while any movie-identification task still awaits Bot 1 delivery."""
+    conn = None
+    cur = None
+    try:
+        conn = group_clip_get_db_conn_retry("private video task")
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM tasks
+                WHERE task_type='movie_identification'
+                  AND COALESCE(payload->>'bot1_delivered','false') <> 'true'
+                  AND status NOT IN ('failed','cancelled','rejected')
+            )
+        """)
+        row = cur.fetchone()
+        return bool(row and row[0])
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+# Active Change Movie sessions: one pending replacement per operator.
+_CHANGE_MOVIE_SESSIONS = {}
+_CHANGE_MOVIE_LOCK = threading.Lock()
+
+# Independent AI Movie Checker review sessions (separate from Change Movie).
+_AI_REVIEW_SESSIONS = {}       # operator_id -> active task session
+_AI_REVIEW_TASK_LOCKS = {}     # task_id -> operator_id
+_AI_REVIEW_LOCK = threading.RLock()
+# FUTURE EXTENSION BOUNDARY:
+# The planned Akwai/Babu-to-order workflow must use its own callback prefixes,
+# session registry, and task locks. It may reuse existing order/payment/delivery
+# helpers, but must not take over Change Movie or AI review handlers.
+
+# ============================================================
+# DEBUG DISABLED — compatibility helper only
+# ============================================================
+def group_clip_debug(*args, **kwargs):
+    return None
+
+
+AI_MOVIE_COMPANY_PRIORITY = (
+    "Sultan", "Algaita", "Mega", "Fikira", "Gwani",
+    "Ysf zamani", "C man", "D love", "Alhussain", "Badawa", "Pk studio",
+)
+
+# ============================================================
+# 2. COMMON HELPERS
+# ============================================================
+def group_clip_user_name(user):
+    parts = [getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or ""]
+    return " ".join(x.strip() for x in parts if x.strip()) or "Unknown"
+
+
+def group_clip_username(user):
+    return f"@{user.username}" if getattr(user, "username", None) else "Babu username"
+
+
+def group_clip_safe(value):
+    return html.escape(str(value or ""))
+
+
+def group_clip_json_dict(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            result = json.loads(value)
+            return result if isinstance(result, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def group_clip_normalize_words(value):
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    value = "".join(c for c in unicodedata.normalize("NFKD", value) if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", value)).strip()
+
+
+def group_clip_title_match_key(value):
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}", " ", text)
+    text = re.sub(r"\biii\b", " 3 ", text)
+    text = re.sub(r"\bii\b", " 2 ", text)
+    text = re.sub(r"\biv\b", " 4 ", text)
+    text = re.sub(r"\bi\b", " 1 ", text)
+    text = re.sub(r"\bv\b", " 5 ", text)
+    text = re.sub(r"\bsi\s*([0-9]+)\b", r" \1 ", text)
+    text = re.sub(r"\bs([0-9]+)\b", r" \1 ", text)
+    return group_clip_normalize_words(text)
+
+
+def group_clip_title_similarity(a, b):
+    from difflib import SequenceMatcher
+    ka, kb = group_clip_title_match_key(a), group_clip_title_match_key(b)
+    if not ka or not kb:
+        return 0.0
+    if ka == kb:
+        return 1.0
+    ta, tb = set(ka.split()), set(kb.split())
+    overlap = len(ta & tb) / max(1, len(ta | tb))
+    return max(SequenceMatcher(None, ka, kb).ratio(), overlap)
+
+
+# ============================================================
+# 3. GROUP REPLIES
+# ============================================================
+GROUP_CLIP_REPLY_MESSAGES = (
+    "Malam {name} kaje ka huta ina kan bincika bidiyo dinka zan aika da sakamako a Private Chat🤗",
+    "Malam {name} aikinka zan shiga yanzu\nKa duba Private chat ka karbi Complete ba fim din😍",
+    "Yallabai {name} Karka damu zan duba wannan gajeren video zan turama cikakken sa A Private chat 😎",
+    "Aha naga wannan sakon naka malam {name}\nZan duba video din zan sa maka cikakken sa a Private chat 🥰🙏",
+    "Yauwa na ga wannan video din🥳\nKarka damu malam {name} zan bincika shi kuma zan tura maka cikakken a Private chat 🤠",
+)
+
+
+def group_clip_send_random_group_reply(message):
+    name = getattr(message.from_user, "first_name", None) or group_clip_user_name(message.from_user) or "Aboki"
+    text = random.choice(GROUP_CLIP_REPLY_MESSAGES).format(name=group_clip_safe(name))
+    return bot.copy_message(message.chat.id, message.chat.id, message.message_id,
+                            caption=f"<b>{text}</b>", parse_mode="HTML",
+                            reply_to_message_id=message.message_id)
+
+
+# ============================================================
+# 4. TWO-HOUR RESTRICTION + ADMIN NOTICE
+# ============================================================
+def group_clip_restrict_user_2_hours(message):
+    user, group_id = message.from_user, message.chat.id
+    try:
+        bot.restrict_chat_member(
+            chat_id=group_id, user_id=user.id,
+            until_date=int(time.time()) + CLIP_USER_RESTRICTION_SECONDS,
+            permissions=ChatPermissions(
+                can_send_messages=False, can_send_audios=False,
+                can_send_documents=False, can_send_photos=False,
+                can_send_videos=False, can_send_video_notes=False,
+                can_send_voice_notes=False, can_send_polls=False,
+                can_send_other_messages=False, can_add_web_page_previews=False))
+        bot.send_message(CLIP_ADMIN_ID,
+            "✅ AN DAKATAR DA USER NA TSAYIN 2 HOURS\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"User: {group_clip_safe(group_clip_user_name(user))}\n"
+            f"User ID: <code>{user.id}</code>\nGroup ID: <code>{group_id}</code>\n"
+            f"Message ID: <code>{message.message_id}</code>\n━━━━━━━━━━━━━━━━━━━━", parse_mode="HTML")
+        return True
+    except Exception as error:
+        logging.exception("GROUP USER 2-HOUR RESTRICTION FAILED")
+        try:
+            bot.send_message(CLIP_ADMIN_ID,
+                "❌ AN KASA DAKATAR DA USER\n"
+                f"User: {group_clip_safe(group_clip_user_name(user))}\n"
+                f"User ID: <code>{user.id}</code>\nGroup ID: <code>{group_id}</code>\n"
+                f"Dalili: {group_clip_safe(str(error)[:2000])}", parse_mode="HTML")
+        except Exception:
+            logging.exception("RESTRICTION FAILURE ADMIN NOTICE FAILED")
+        return False
+
+
+# ============================================================
+# 5. ADMIN /unban USER_ID
+# ============================================================
+@bot.message_handler(commands=["unban"])
+def group_clip_admin_unban(message):
+    if not message.from_user or int(message.from_user.id) != CLIP_ADMIN_ID:
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) != 2:
+        bot.reply_to(message, "<b>Amfani:</b>\n/unban USER_ID\n\n<b>Misali:</b>\n/unban 9383838383", parse_mode="HTML")
+        return
+    try:
+        target_id = int(parts[1])
+        if target_id <= 0:
+            raise ValueError("Invalid user ID")
+        bot.restrict_chat_member(
+            chat_id=CLIP_CHANNEL_VIDEO, user_id=target_id,
+            permissions=ChatPermissions(
+                can_send_messages=True, can_send_audios=True,
+                can_send_documents=True, can_send_photos=True,
+                can_send_videos=True, can_send_video_notes=True,
+                can_send_voice_notes=True, can_send_polls=True,
+                can_send_other_messages=True, can_add_web_page_previews=True))
+        bot.reply_to(message,
+            "<b>✅ AN BUƊE USER NASARA!</b>\n"
+            f"User ID: <code>{target_id}</code>\nGroup ID: <code>{CLIP_CHANNEL_VIDEO}</code>", parse_mode="HTML")
+    except ValueError:
+        bot.reply_to(message, "<b>❌ User ID bai dace ba.</b>\nMisali: /unban 9383838383", parse_mode="HTML")
+    except Exception as error:
+        logging.exception("ADMIN UNBAN COMMAND FAILED")
+        bot.reply_to(message, f"<b>❌ AN KASA BUƊE USER</b>\n{group_clip_safe(str(error)[:2000])}", parse_mode="HTML")
+
+
+# ============================================================
+# 6. FILTER + VIDEO DETECTION
+# ============================================================
+def group_clip_is_valid(message):
+    return bool(message and message.chat and message.chat.id == CLIP_CHANNEL_VIDEO
+                and message.chat.type in ("group", "supergroup")
+                and message.from_user and not message.from_user.is_bot
+                and int(message.from_user.id) != CLIP_ADMIN_ID)
+
+
+def group_clip_get_video(message):
+    if message.video:
+        item = message.video
+        return {"file_id": item.file_id, "file_unique_id": item.file_unique_id,
+                "file_size": int(item.file_size or 0), "file_name": None,
+                "mime_type": item.mime_type or "video/mp4", "file_type": "video"}
+    if message.document and (message.document.mime_type or "").lower().startswith("video/"):
+        item = message.document
+        return {"file_id": item.file_id, "file_unique_id": item.file_unique_id,
+                "file_size": int(item.file_size or 0), "file_name": item.file_name,
+                "mime_type": item.mime_type, "file_type": "document_video"}
+    return None
+
+
+def group_clip_oversize_video(message):
+    try:
+        bot.copy_message(message.from_user.id, message.chat.id, message.message_id)
+        bot.send_message(message.from_user.id,
+            "<b>Wannan Video da ka tura a group yayi girma.</b>\n"
+            "Bani da izinin sarrafa video da ya wuce 50MB.\n\n"
+            "Ka rage girmansa ka sake aiko shi a Group din☺️\n\nMun gode.", parse_mode="HTML")
+    except Exception:
+        logging.exception("OVERSIZE VIDEO USER DM FAILED")
+    finally:
+        try:
+            bot.delete_message(message.chat.id, message.message_id)
+        except Exception:
+            logging.exception("OVERSIZE VIDEO GROUP DELETE FAILED")
+    return False
+
+
+# ============================================================
+# 7. ADULT CAPTION PROTECTION
+# ============================================================
+GROUP_CLIP_ADULT_KEYWORDS = (
+    "porn", "porno", "pornography", "xxx", "sex", "sexual", "sex video", "sex film",
+    "adult", "adult video", "adult movie", "nude", "nudes", "nudity", "naked", "erotic",
+    "hentai", "blowjob", "handjob", "onlyfans", "milf", "rape", "incest", "orgasm",
+    "masturbation", "batsa", "tsiraici", "iskanci", "karuwanci", "lalata",
+    "bidiyon batsa", "hotunan batsa", "finafinan batsa", "fim din batsa")
+
+
+def group_clip_normalize_caption(caption):
+    value = unicodedata.normalize("NFKC", caption or "").lower()
+    value = "".join(c for c in unicodedata.normalize("NFKD", value) if not unicodedata.combining(c))
+    for old, new in {"@":"a", "0":"o", "1":"i", "!":"i", "3":"e", "4":"a", "5":"s", "$":"s", "7":"t", "8":"b"}.items():
+        value = value.replace(old, new)
+    return re.sub(r"[^a-z0-9]+", "", value)
+
+
+def group_clip_is_adult_caption(caption):
+    normalized = group_clip_normalize_caption(caption)
+    return any(group_clip_normalize_caption(word) in normalized for word in GROUP_CLIP_ADULT_KEYWORDS)
+
+
+def group_clip_send_report(message, video_info):
+    user = message.from_user
+    report = ("🚨 GROUP VIDEO CONTENT REPORT\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"Name: {group_clip_user_name(user)}\nUsername: {group_clip_username(user)}\n"
+        f"User ID: {user.id}\nGroup ID: {message.chat.id}\nMessage ID: {message.message_id}\n"
+        f"File Size: {video_info['file_size']}\nFile Name: {video_info['file_name'] or 'Unknown'}\n"
+        f"File Unique ID: {video_info['file_unique_id']}\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"Original Caption:\n{message.caption or 'No caption'}\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"Report Time: {datetime.now(timezone.utc).isoformat()}")
+    try:
+        bot.copy_message(CLIP_REPORT_ID, message.chat.id, message.message_id)
+    except Exception:
+        logging.exception("ADULT REPORT VIDEO COPY FAILED")
+    bot.send_message(CLIP_REPORT_ID, report[:3900])
+
+
+def group_clip_remove_and_restrict(message):
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        logging.exception("ADULT MESSAGE DELETE FAILED")
+    try:
+        bot.restrict_chat_member(
+            chat_id=message.chat.id, user_id=message.from_user.id,
+            until_date=int(time.time()) + CLIP_BAN_SECONDS,
+            permissions=ChatPermissions(
+                can_send_messages=False, can_send_audios=False, can_send_documents=False,
+                can_send_photos=False, can_send_videos=False, can_send_video_notes=False,
+                can_send_voice_notes=False, can_send_polls=False,
+                can_send_other_messages=False, can_add_web_page_previews=False))
+    except Exception:
+        logging.exception("24-HOUR RESTRICTION FAILED")
+
+
+# ============================================================
+# 8. DM ACKNOWLEDGEMENT + FAILURE NOTICE
+# ============================================================
+def group_clip_send_acknowledgement(message):
+    return bot.copy_message(
+        chat_id=message.from_user.id, from_chat_id=message.chat.id,
+        message_id=message.message_id,
+        caption="<b>MADALLA NA KARBI BIDIYONKA INA BINCIKAWA 😊</b>\n\n"
+                "<b>Dan Allah ka jira idan na samu video din zan sanar da kai🤗</b>",
+        parse_mode="HTML")
+
+
+def group_clip_private_message_failed(message):
+    user = message.from_user
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        logging.exception("FAILED TO DELETE GROUP VIDEO")
+    mention = f'<a href="tg://user?id={user.id}">{group_clip_safe(group_clip_user_name(user))}</a>'
+    try:
+        bot.send_message(message.chat.id,
+            f"<b>Yi hakuri malam {mention}</b>\n\n"
+            "<b>Aikin ka bazai kammala ba.\nDa bukatar kaje AlgaitaBot ka taba &lt;start&gt;.\n"
+            "Sannan kazo ka turo video din anan group.\n\nMun gode🙏</b>", parse_mode="HTML")
+    except Exception:
+        logging.exception("PRIVATE MESSAGE FAILURE NOTICE FAILED")
+
+
+# DB connection retry for incoming media tasks: never acknowledge before a task is saved.
+def group_clip_get_db_conn_retry(context="media task"):
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            return get_all_chat_db_conn()
+        except Exception as exc:
+            last_error = exc
+            logging.exception("ALL CHAT DB CONNECTION FAILED (%s) attempt %s/3", context, attempt)
+            if attempt < 3:
+                time.sleep(1)
+    try:
+        bot.send_message(
+            CLIP_ADMIN_ID,
+            "❌ ALL CHAT DB CONNECTION FAILED AFTER 3 ATTEMPTS\n"
+            f"Context: {context}\nError: {str(last_error)[:2500]}"
+        )
+    except Exception:
+        logging.exception("DB CONNECTION FAILURE DEBUG NOTIFICATION FAILED")
+    raise last_error
+
+
+# ============================================================
+# 9. TASK CREATION — ALL CHAT DB
+# ============================================================
+def group_clip_create_task(message, video_info, ack_message,
+                           source_chat_id=None, source_message_id=None):
+    """
+    Create the AI task using the original private-chat user identity,
+    while storing the copied message IDs from CLIP_CHANNEL_VIDEO.
+    """
+    user = message.from_user
+    source_chat_id = int(source_chat_id if source_chat_id is not None else message.chat.id)
+    source_message_id = int(source_message_id if source_message_id is not None else message.message_id)
+    conn = None
+    cur = None
+    try:
+        conn = group_clip_get_db_conn_retry("admin short media task")
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM chat_messages WHERE telegram_chat_id=%s AND telegram_message_id=%s LIMIT 1",
+            (source_chat_id, source_message_id)
+        )
+        if cur.fetchone():
+            conn.rollback()
+            return None
+
+        cur.execute("""
+            INSERT INTO customers (user_id, username, first_name, last_name,
+                first_seen_at, last_interaction_at, total_messages, updated_at)
+            VALUES (%s,%s,%s,%s,NOW(),NOW(),1,NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                username=EXCLUDED.username, first_name=EXCLUDED.first_name,
+                last_name=EXCLUDED.last_name, last_interaction_at=NOW(),
+                total_messages=customers.total_messages+1, updated_at=NOW()
+        """, (user.id, user.username, user.first_name, user.last_name))
+
+        payload = {
+            "source": "telegram_group",
+            "telegram_chat_id": source_chat_id,
+            "telegram_message_id": source_message_id,
+            "file_id_bot1": video_info["file_id"],
+            "file_unique_id": video_info["file_unique_id"],
+            "file_size": video_info["file_size"],
+            "file_name": video_info["file_name"],
+            "mime_type": video_info["mime_type"],
+            "file_type": video_info["file_type"],
+            "caption": message.caption or "",
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "user_id": user.id,
+            "user_video_chat_id": int(message.chat.id),
+            "user_video_message_id": int(message.message_id),
+            "ack_chat_id": user.id,
+            "ack_message_id": int(ack_message.message_id),
+            "bot1_delivered": False,
+            "movie_order_created": False
+        }
+        cur.execute("""
+            INSERT INTO tasks (user_id,task_type,status,priority,payload)
+            VALUES (%s,'movie_identification','pending',5,%s::jsonb) RETURNING task_id
+        """, (user.id, json.dumps(payload)))
+        task_id = cur.fetchone()[0]
+
+        cur.execute("""
+            INSERT INTO chat_messages (user_id,task_id,telegram_chat_id,telegram_message_id,
+                direction,sender_type,message_type,content,file_id,file_unique_id,file_name,
+                mime_type,file_size,language_code)
+            VALUES (%s,%s,%s,%s,'incoming','user','video',%s,%s,%s,%s,%s,%s,%s)
+        """, (user.id, task_id, source_chat_id, source_message_id, message.caption or "",
+              video_info["file_id"], video_info["file_unique_id"], video_info["file_name"],
+              video_info["mime_type"], video_info["file_size"], getattr(user, "language_code", None)))
+        conn.commit()
+        group_clip_wake_result_worker(task_id)
+        logging.info("PRIVATE VIDEO TASK CREATED: %s", task_id)
+        return str(task_id)
+    except Exception:
+        conn.rollback()
+        logging.exception("PRIVATE VIDEO TASK CREATION FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# ADMIN_SHORT — CHANNEL MEDIA -> AI TASK ONLY (NO ORDER/PAYMENT)
+# Only posts inside this channel are accepted by this route.
+# Private DM users continue through the original paid workflow.
+# ============================================================
+
+def group_clip_admin_short_get_media(message):
+    if getattr(message, "video", None):
+        item = message.video
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": None,
+            "mime_type": getattr(item, "mime_type", None) or "video/mp4",
+            "file_type": "video",
+            "media_type": "video"
+        }
+
+    if getattr(message, "document", None):
+        item = message.document
+        mime = str(getattr(item, "mime_type", "") or "").lower()
+        if not mime.startswith("video/"):
+            return None
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": getattr(item, "file_name", None),
+            "mime_type": getattr(item, "mime_type", None) or "video/mp4",
+            "file_type": "document_video",
+            "media_type": "video"
+        }
+
+    photos = getattr(message, "photo", None)
+    if photos:
+        item = photos[-1]
+        return {
+            "file_id": str(item.file_id),
+            "file_unique_id": str(getattr(item, "file_unique_id", "") or ""),
+            "file_size": int(getattr(item, "file_size", 0) or 0),
+            "file_name": None,
+            "mime_type": "image/jpeg",
+            "file_type": "photo",
+            "media_type": "image"
+        }
+    return None
+
+
+def group_clip_admin_short_create_task(message, media, relay_message=None):
+    """Queue ADMIN_SHORT media for AI recognition without creating a customer order."""
+    channel_id = int(message.chat.id)
+    message_id = int(message.message_id)
+    relay_chat_id = int(relay_message.chat.id) if relay_message else channel_id
+    relay_message_id = int(relay_message.message_id) if relay_message else message_id
+    relay_media = media
+    if relay_message and getattr(relay_message, "photo", None):
+        relayed_photo = relay_message.photo[-1]
+        relay_media = dict(media)
+        relay_media["file_id"] = str(relayed_photo.file_id)
+        relay_media["file_unique_id"] = str(getattr(relayed_photo, "file_unique_id", "") or media.get("file_unique_id") or "")
+        relay_media["file_size"] = int(getattr(relayed_photo, "file_size", 0) or media.get("file_size") or 0)
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT task_id
+            FROM tasks
+            WHERE payload->>'source'='admin_short'
+              AND payload->>'admin_short_chat_id'=%s
+              AND payload->>'admin_short_message_id'=%s
+            ORDER BY created_at DESC
+            LIMIT 1
+        """, (str(channel_id), str(message_id)))
+        existing = cur.fetchone()
+        if existing:
+            conn.rollback()
+            return str(existing[0]), False
+
+        cur.execute("""
+            INSERT INTO customers (
+                user_id, username, first_name, last_name,
+                first_seen_at, last_interaction_at, total_messages, updated_at
+            )
+            VALUES (%s,NULL,'ADMIN_SHORT','CHANNEL',NOW(),NOW(),1,NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                last_interaction_at=NOW(),
+                total_messages=customers.total_messages+1,
+                updated_at=NOW()
+        """, (int(CLIP_ADMIN_ID),))
+
+        payload = {
+            "source": "admin_short",
+            "source_type": "admin_short_channel",
+            "admin_short_chat_id": channel_id,
+            "admin_short_message_id": message_id,
+            "telegram_chat_id": relay_chat_id,
+            "telegram_message_id": relay_message_id,
+            "source_chat_id": relay_chat_id,
+            "source_message_id": relay_message_id,
+            "admin_short_relay_chat_id": relay_chat_id,
+            "admin_short_relay_message_id": relay_message_id,
+            "file_id_bot1": relay_media["file_id"],
+            "file_unique_id": relay_media["file_unique_id"],
+            "file_size": int(relay_media["file_size"] or 0),
+            "file_name": relay_media.get("file_name"),
+            "mime_type": relay_media["mime_type"],
+            "file_type": relay_media["file_type"],
+            "media_type": relay_media["media_type"],
+            "caption": getattr(message, "caption", None) or "",
+            "user_id": int(CLIP_ADMIN_ID),
+            "username": None,
+            "first_name": "ADMIN_SHORT",
+            "last_name": "CHANNEL",
+            "bot1_delivered": False,
+            "movie_order_created": False,
+            "admin_short_result_sent": False
+        }
+        if media["media_type"] == "image":
+            payload["photo_file_id"] = relay_media["file_id"]
+            payload["admin_short_original_photo_file_id"] = media["file_id"]
+
+        cur.execute("""
+            INSERT INTO tasks (user_id,task_type,status,priority,payload)
+            VALUES (%s,'movie_identification','pending',5,%s::jsonb)
+            RETURNING task_id
+        """, (int(CLIP_ADMIN_ID), json.dumps(payload, ensure_ascii=False)))
+        task_id = str(cur.fetchone()[0])
+        payload["task_id"] = task_id
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps({"task_id": task_id}), task_id))
+
+        if media["media_type"] == "image":
+            cur.execute("""
+                INSERT INTO chat_messages (
+                    user_id,task_id,telegram_chat_id,telegram_message_id,
+                    direction,sender_type,message_type,content,file_id,file_unique_id,
+                    file_name,mime_type,file_size,language_code
+                )
+                VALUES (%s,%s,%s,%s,'incoming','user','photo',%s,%s,%s,NULL,'image/jpeg',%s,NULL)
+                ON CONFLICT DO NOTHING
+            """, (
+                int(CLIP_ADMIN_ID), task_id, relay_chat_id, relay_message_id,
+                getattr(message, "caption", None) or "",
+                relay_media["file_id"], relay_media["file_unique_id"],
+                int(relay_media["file_size"] or 0)
+            ))
+        conn.commit()
+        group_clip_wake_result_worker(task_id)
+        logging.info("ADMIN_SHORT AI TASK CREATED task=%s message=%s", task_id, message_id)
+        return task_id, True
+    except Exception:
+        conn.rollback()
+        logging.exception("ADMIN_SHORT TASK CREATION FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+@bot.channel_post_handler(content_types=["video", "photo", "document"])
+def group_clip_admin_short_channel_receiver(message):
+    if not message or not message.chat or int(message.chat.id) != int(ADMIN_SHORT):
+        return
+    media = group_clip_admin_short_get_media(message)
+    if not media:
+        logging.info("ADMIN_SHORT ignored unsupported document message=%s", getattr(message, "message_id", None))
+        return
+    try:
+        relay_message = None
+        if media["media_type"] == "image":
+            # Match the established video pipeline: copy media into Clip first,
+            # then store the copied Clip chat/message IDs in the AI task.
+            relay_message = bot.copy_message(
+                chat_id=int(CLIP_CHANNEL_VIDEO),
+                from_chat_id=int(message.chat.id),
+                message_id=int(message.message_id)
+            )
+        task_id, created = group_clip_admin_short_create_task(
+            message, media, relay_message=relay_message
+        )
+        if not created and relay_message:
+            try:
+                bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(relay_message.message_id))
+            except Exception:
+                logging.exception("DUPLICATE ADMIN_SHORT PHOTO RELAY CLEANUP FAILED")
+        if created:
+            logging.info("ADMIN_SHORT media queued for AI task=%s", task_id)
+    except Exception:
+        logging.exception("ADMIN_SHORT MEDIA RECEIVE FAILED")
+        try:
+            bot.send_message(
+                int(ADMIN_SHORT),
+                "❌ An kasa saka wannan hoto/bidiyo cikin tsarin binciken AI. "
+                "An rubuta kuskuren a log."
+            )
+        except Exception:
+            logging.exception("ADMIN_SHORT FAILURE NOTICE FAILED")
+
+
+def group_clip_admin_short_send_ai_result(task_id, payload, result_json):
+    """
+    Publish the complete AI result as readable text in ADMIN_SHORT.
+    This path deliberately does not search the movie catalogue, create orders,
+    create payment links, or send anything to a customer.
+    """
+    payload = group_clip_json_dict(payload)
+    result_json = group_clip_json_dict(result_json)
+    if not result_json:
+        raise ValueError("ADMIN_SHORT AI result bai ƙunshi bayanai ba.")
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    claimed = False
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND COALESCE(payload->>'admin_short_result_sent','false') <> 'true'
+              AND COALESCE(payload->>'admin_short_result_sending','false') <> 'true'
+        """, (json.dumps({"admin_short_result_sending": True}), str(task_id)))
+        claimed = cur.rowcount == 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    if not claimed:
+        return
+
+    try:
+        rendered = json.dumps(result_json, ensure_ascii=False, indent=2, default=str)
+        header = (
+            "🎬 AI MOVIE IDENTIFICATION RESULT\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"Task ID: {task_id}\n"
+            "Source: ADMIN_SHORT\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+        )
+        # Telegram message limit is 4096 characters. Keep a safety margin.
+        chunks = []
+        remaining = header + rendered
+        while remaining:
+            if len(remaining) <= 3600:
+                chunks.append(remaining)
+                break
+            split_at = remaining.rfind("\n", 0, 3600)
+            if split_at < 1000:
+                split_at = 3600
+            chunks.append(remaining[:split_at])
+            remaining = remaining[split_at:].lstrip("\n")
+
+        sent_ids = []
+        for index, chunk in enumerate(chunks, start=1):
+            prefix = f"[{index}/{len(chunks)}]\n" if len(chunks) > 1 else ""
+            sent = bot.send_message(
+                int(ADMIN_SHORT),
+                prefix + chunk,
+                disable_web_page_preview=True
+            )
+            sent_ids.append(int(sent.message_id))
+            time.sleep(0.4)
+
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (json.dumps({
+                "admin_short_result_sending": False,
+                "admin_short_result_sent": True,
+                "admin_short_result_message_ids": sent_ids,
+                "bot1_delivered": True,
+                "movie_order_created": False
+            }), str(task_id)))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+    except Exception as send_error:
+        logging.exception("ADMIN_SHORT AI RESULT SEND FAILED task=%s", task_id)
+        try:
+            conn = get_all_chat_db_conn()
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    UPDATE tasks
+                    SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                        updated_at=NOW()
+                    WHERE task_id=%s
+                """, (json.dumps({
+                    "admin_short_result_sending": False,
+                    "admin_short_result_send_failed": True,
+                    "admin_short_result_send_error": str(send_error)[:1000],
+                    "bot1_delivered": True
+                }), str(task_id)))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if cur:
+                    cur.close()
+                conn.close()
+        except Exception:
+            logging.exception("ADMIN_SHORT FAILED RESULT STATE SAVE FAILED task=%s", task_id)
+        raise
+
+
+# ============================================================
+# 10. AI RESULT EXTRACTION
+# ============================================================
+def group_clip_extract_ai_movie(result):
+    result = group_clip_json_dict(result)
+    title = result.get("movie_title") or result.get("title") or result.get("film_title") or result.get("movie")
+    year = result.get("movie_year") or result.get("year") or result.get("release_year")
+    if isinstance(title, dict):
+        title = title.get("title") or title.get("name")
+    title = str(title or "").strip()
+    if not title:
+        raise ValueError("AI result bai ƙunshi movie title ba.")
+    match = re.search(r"\b(19\d{2}|20\d{2})\b", str(year or ""))
+    if not match:
+        match = re.search(r"\b(19\d{2}|20\d{2})\b", title)
+    if not match:
+        raise ValueError("AI result bai ƙunshi shekarar fim ba.")
+    release_year = int(match.group(1))
+    clean_title = re.sub(r"\s*[-(]?\b(19\d{2}|20\d{2})\b[)]?\s*$", "", title).strip() or title
+    # Company is metadata wherever it appears; the year remains a separate exact key.
+    try:
+        clean_title, _company = group_clip_strip_company_from_title(clean_title)
+    except Exception:
+        pass
+    return clean_title, release_year
+
+
+# ============================================================
+# 11. ORIGINAL MOVIE NAME SEARCH — ALL CHAT DB
+# ============================================================
+def group_clip_original_title_alias_keys(value):
+    """Return the main title and parenthesized aliases without weakening year checks."""
+    raw = str(value or "")
+    values = [raw]
+    values.extend(re.findall(r"\(([^()]*)\)|\[([^\]]*)\]|\{([^}]*)\}", raw))
+    flattened = []
+    for item in values:
+        if isinstance(item, tuple):
+            flattened.extend(x for x in item if x)
+        else:
+            flattened.append(item)
+    keys = set()
+    for item in flattened:
+        # The year is validated separately by the exact SQL release_year filter.
+        item = re.sub(r"\b(?:19|20)\d{2}\b", " ", str(item))
+        key = group_clip_title_match_key(item)
+        if key:
+            keys.add(key)
+    # Also compare the complete string after removing brackets; this handles
+    # entries such as RAM (Rapid Action Mission) 2022.
+    stripped = re.sub(r"\([^)]*\)|\[[^]]*\]|\{[^}]*\}", " ", raw)
+    stripped = re.sub(r"\b(?:19|20)\d{2}\b", " ", stripped)
+    key = group_clip_title_match_key(stripped)
+    if key:
+        keys.add(key)
+    return keys
+
+
+def group_clip_find_movie_group_keys(original_title, release_year):
+    """Find every matching original-title group key; release year is always exact."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT id,group_key,original_title,release_year
+            FROM movies_name
+            WHERE release_year=%s
+            ORDER BY id ASC
+        """, (int(release_year),))
+        year_rows = cur.fetchall() or []
+        target_keys = group_clip_original_title_alias_keys(original_title)
+        matched_rows = []
+        method = None
+        for row in year_rows:
+            aliases = group_clip_original_title_alias_keys(row.get("original_title"))
+            if target_keys & aliases:
+                matched_rows.append(row)
+        if matched_rows:
+            method = "exact_or_parenthetical_alias"
+        else:
+            scored = []
+            for row in year_rows:
+                aliases = group_clip_original_title_alias_keys(row.get("original_title"))
+                score = max((group_clip_title_similarity(k, a) for k in target_keys for a in aliases), default=0)
+                # Fuzzy is deliberately conservative and still only among exact-year rows.
+                if score >= 0.88:
+                    scored.append((score, row))
+            if scored:
+                best = max(score for score, _ in scored)
+                matched_rows = [row for score, row in scored if score >= best - 0.01]
+                method = f"strict_year_fuzzy_{best:.3f}"
+        output, seen = [], set()
+        for row in matched_rows:
+            key = row.get("group_key")
+            if key and key not in seen:
+                seen.add(key)
+                output.append({"group_key": key, "original_title": row.get("original_title"),
+                               "release_year": row.get("release_year"), "match_method": method})
+        return output
+    finally:
+        if cur: cur.close()
+        conn.close()
+
+
+def group_clip_find_movie_group_keys_latest(original_title, release_year):
+    """Compatibility wrapper: return ALL matching group keys, not only one latest row."""
+    return group_clip_find_movie_group_keys(original_title, release_year)
+
+
+# ============================================================
+# 12. ITEMS SEARCH — MOVIE DB (get_conn)
+# ============================================================
+def group_clip_fetch_items_for_group_keys(group_keys):
+    if not group_keys:
+        return []
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT id,title,price,file_id,group_key,
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM information_schema.columns
+                       WHERE table_name='items' AND column_name='file_name'
+                   ) THEN NULL ELSE NULL END AS file_name
+            FROM items WHERE group_key = ANY(%s) ORDER BY id ASC
+        """, (list(group_keys),))
+        rows = cur.fetchall() or []
+        # Read file_name only when the existing catalogue has that column.
+        cur.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                     WHERE table_name='items' AND column_name='file_name')""")
+        if cur.fetchone()[0]:
+            cur.execute("SELECT id,file_name FROM items WHERE group_key=ANY(%s)", (list(group_keys),))
+            names = {int(r['id']): r.get('file_name') for r in cur.fetchall()}
+            for row in rows: row['file_name'] = names.get(int(row['id']))
+        return rows
+    finally:
+        if cur: cur.close()
+        conn.close()
+
+
+# ============================================================
+# 13. COMPANY DETECTION + PRIORITY
+# ============================================================
+def group_clip_detect_company(title):
+    """Find configured dubbing company anywhere in a title, including before/after year."""
+    text = str(title or "")
+    normalized = " " + group_clip_normalize_words(text) + " "
+    for company in AI_MOVIE_COMPANY_PRIORITY:
+        token = " " + group_clip_normalize_words(company) + " "
+        if token.strip() and token in normalized:
+            return company
+    for section in re.findall(r"\(([^()]*)\)|\[([^\]]*)\]|\{([^}]*)\}", text):
+        for candidate in section:
+            candidate = re.sub(r"[^A-Za-z0-9 &'_-]", " ", candidate).strip(" -_'")
+            if candidate and len(candidate) <= 45:
+                return candidate
+    return None
+
+
+def group_clip_strip_company_from_title(title):
+    """Remove only recognized company metadata; retain release years and movie tokens."""
+    text = str(title or "")
+    company = group_clip_detect_company(text)
+    if not company:
+        return re.sub(r"\s+", " ", text).strip(), None
+    # Remove parenthesized/bracketed company labels.
+    text = re.sub(r"[\(\[\{]\s*" + re.escape(company) + r"\s*[\)\]\}]", " ", text, flags=re.I)
+    # Remove standalone company token anywhere, never numeric year tokens.
+    text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(company) + r"(?![A-Za-z0-9])", " ", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text, company
+
+
+
+def group_clip_select_movie_group(group_rows, item_rows):
+    by_group = {}
+    movie_by_group = {str(x.get("group_key")): x for x in group_rows if x.get("group_key")}
+    for item in item_rows:
+        if item.get("group_key"):
+            by_group.setdefault(str(item["group_key"]), []).append(item)
+    candidates = []
+    for key, movie in movie_by_group.items():
+        usable = [x for x in by_group.get(key, []) if x.get("file_id")]
+        if usable:
+            company_matches = [group_clip_detect_company(x.get("title") or "") for x in usable]
+            movie_company = group_clip_detect_company(movie.get("original_title") or "")
+            if movie_company:
+                company_matches.append(movie_company)
+            company_matches = [x for x in company_matches if x]
+            company = None
+            if company_matches:
+                known = [x for x in company_matches if x.casefold() in {v.casefold() for v in AI_MOVIE_COMPANY_PRIORITY}]
+                if known:
+                    company = min(known, key=lambda x: next(i for i,v in enumerate(AI_MOVIE_COMPANY_PRIORITY) if v.casefold()==x.casefold()))
+                else:
+                    company = company_matches[0]
+            candidates.append({"group_key":key,"items":sorted(usable,key=lambda x:int(x["id"])),
+                               "first_item_id":min(int(x["id"]) for x in usable),
+                               "latest_item_id":max(int(x["id"]) for x in usable),"company":company})
+    if not candidates:
+        return None, "no_files"
+    known_rank = {name.casefold(): i for i, name in enumerate(AI_MOVIE_COMPANY_PRIORITY)}
+    ranked = [x for x in candidates if x["company"] and x["company"].casefold() in known_rank]
+    if ranked:
+        chosen = min(ranked,key=lambda x:(known_rank[x["company"].casefold()],-x["latest_item_id"]))
+        reason = "company_priority"
+    else:
+        unknown = [x for x in candidates if x["company"]]
+        if unknown:
+            chosen = max(unknown,key=lambda x:x["latest_item_id"])
+            reason = "new_company"
+        else:
+            chosen = max(candidates,key=lambda x:x["latest_item_id"])
+            reason = "latest_inserted"
+    for item in chosen["items"]:
+        item["_company"] = chosen.get("company")
+    return chosen, reason
+
+
+
+# ============================================================
+# 14. CREATE ORDER — ALL CHAT DB
+# ============================================================
+def group_clip_create_ai_order(task_id,user_id,selected_movie,movie_title,movie_year):
+    """
+    Reuse one unpaid AI order per customer and movie group_key, even when
+    the next request has a different task_id. A paid order is never reused.
+    """
+    if not task_id:
+        raise ValueError("AI task_id babu — ba za a iya kirkirar order ba.")
+
+    user_id = int(user_id)
+    task_id = str(task_id)
+    selected_items = sorted(selected_movie["items"], key=lambda x: int(x["id"]))
+    if not selected_items:
+        raise ValueError("Selected movie group has no file_id.")
+
+    first_item = selected_items[0]
+    total = int(first_item.get("price") or 0)
+    if total <= 0:
+        raise ValueError("Farashin fim bai dace ba.")
+
+    group_key = str(selected_movie["group_key"])
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+
+        # Confirm this task belongs to the requesting customer.
+        cur.execute("""
+            SELECT user_id FROM tasks WHERE task_id=%s FOR UPDATE
+        """, (task_id,))
+        task_row = cur.fetchone()
+        if not task_row:
+            raise ValueError("Ba a samu task_id a tasks ba; an hana kirkirar order.")
+        if task_row[0] is None or int(task_row[0]) != user_id:
+            raise ValueError("Task din ba na wannan user_id ba ne; an hana kirkirar order.")
+
+        # Serialize requests for the same user + movie, including different tasks.
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            (f"ai-order:{user_id}:{group_key}",)
+        )
+
+        # IMPORTANT: Search by user + group_key, NOT task_id.
+        cur.execute("""
+            SELECT id,amount,paid,group_key,task_id
+            FROM bot_order
+            WHERE user_id=%s AND group_key=%s AND paid=0 AND type='AI order'
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+        """, (user_id, group_key))
+        existing = cur.fetchone()
+
+        if existing:
+            order_id = str(existing[0])
+            old_amount = int(existing[1] or total)
+            # Attach the existing order to the newly completed task without
+            # changing bot_order.task_id (delivery/recovery still has its origin).
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s AND user_id=%s
+            """, (json.dumps({
+                "movie_order_created": True,
+                "bot_order_id": order_id,
+                "selected_group_key": group_key,
+                "selected_movie_title": movie_title,
+                "selected_movie_year": int(movie_year),
+                "reused_pending_order": True
+            }), task_id, user_id))
+            if cur.rowcount != 1:
+                raise RuntimeError("An kasa danganta tsohon order da sabon task.")
+            conn.commit()
+            return order_id, old_amount, selected_items
+
+        # No unpaid order for this exact movie/customer: create a new one.
+        order_id = str(uuid.uuid4())
+        cur.execute("""
+            INSERT INTO bot_order (id,user_id,movie_id,item_id,amount,paid,pay_ref,type,
+                task_id,group_key,selected_movie_title,selected_movie_year)
+            VALUES (%s,%s,NULL,%s,%s,0,NULL,'AI order',%s,%s,%s,%s)
+        """, (order_id,user_id,int(first_item["id"]),total,task_id,group_key,
+              movie_title,int(movie_year)))
+
+        # Additive columns let each order row retain its group and original filename.
+        cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+        cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+        for item in selected_items:
+            cur.execute("""
+                INSERT INTO bot_order_items(order_id,item_id,file_id,price,file_name,group_key)
+                VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING
+            """, (order_id,int(item["id"]),item["file_id"],int(item.get("price") or total),
+                  item.get("file_name"),group_key))
+
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s AND user_id=%s
+        """, (json.dumps({
+            "movie_order_created": True,
+            "bot_order_id": order_id,
+            "selected_group_key": group_key,
+            "selected_movie_title": movie_title,
+            "selected_movie_year": int(movie_year),
+            "reused_pending_order": False
+        }), task_id, user_id))
+        if cur.rowcount != 1:
+            raise RuntimeError("An kasa tabbatar da task din da aka kirkiri order dinsa.")
+
+        conn.commit()
+        return order_id,total,selected_items
+    except Exception:
+        conn.rollback()
+        logging.exception("AI BOT ORDER CREATION/REUSE FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def group_clip_ensure_order_message_table(conn):
+    """
+    Durable message history for each order.
+    This supplements the existing tasks.payload fields and makes repeated
+    View Orders presses able to find every earlier payment DM.
+    """
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot_order_payment_messages (
+                order_id TEXT NOT NULL,
+                user_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                deleted_at TIMESTAMPTZ,
+                PRIMARY KEY (order_id, user_id, message_id)
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bot_order_payment_messages_lookup
+            ON bot_order_payment_messages (order_id, user_id)
+        """)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def group_clip_delete_previous_order_message(order_id, user_id):
+    """
+    Delete every earlier payment/order DM for this exact order.
+    Reads the durable message ledger and legacy task payloads so messages
+    created before this fix are also removed.
+    """
+    order_id = str(order_id)
+    user_id = int(user_id)
+    conn = get_all_chat_db_conn()
+    cur = None
+    message_ids = set()
+    try:
+        group_clip_ensure_order_message_table(conn)
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute("""
+            SELECT message_id
+            FROM bot_order_payment_messages
+            WHERE order_id=%s AND user_id=%s AND deleted_at IS NULL
+        """, (order_id, user_id))
+        for row in cur.fetchall() or []:
+            if row.get("message_id"):
+                message_ids.add(int(row["message_id"]))
+
+        # Backward compatibility: recover payment message IDs saved by older
+        # versions in the original order task and tasks linked to this order.
+        cur.execute("""
+            SELECT payload
+            FROM tasks
+            WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+               OR payload->>'bot_order_id'=%s
+        """, (order_id, order_id))
+        for row in cur.fetchall() or []:
+            payload = group_clip_json_dict(row.get("payload"))
+            chat_id = int(payload.get("order_message_chat_id") or user_id)
+            message_id = payload.get("order_message_id")
+            if message_id and chat_id == user_id:
+                message_ids.add(int(message_id))
+    except Exception:
+        logging.exception("PREVIOUS ORDER MESSAGE LOOKUP FAILED order=%s", order_id)
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    deleted_ids = set()
+    for message_id in message_ids:
+        try:
+            bot.delete_message(user_id, int(message_id))
+            deleted_ids.add(int(message_id))
+        except Exception:
+            # Telegram returns an error when the message is already deleted,
+            # too old, or otherwise unavailable. Continue with the other IDs.
+            logging.info(
+                "Old order DM already absent or cannot be deleted: order=%s message=%s",
+                order_id, message_id
+            )
+
+    # Mark successfully deleted ledger entries and clear the legacy task pointer.
+    if deleted_ids:
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            group_clip_ensure_order_message_table(conn)
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE bot_order_payment_messages
+                SET deleted_at=NOW()
+                WHERE order_id=%s AND user_id=%s AND message_id = ANY(%s)
+            """, (order_id, user_id, list(deleted_ids)))
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||
+                    '{"order_message_id":null}'::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+                   OR payload->>'bot_order_id'=%s
+            """, (order_id, order_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logging.exception("ORDER MESSAGE DELETE LEDGER UPDATE FAILED order=%s", order_id)
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+
+def group_clip_save_order_message(order_id, user_id, sent):
+    """Persist each new payment DM in both the durable ledger and legacy task payload."""
+    if not sent:
+        return
+    order_id = str(order_id)
+    user_id = int(user_id)
+    message_id = int(sent.message_id)
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        group_clip_ensure_order_message_table(conn)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO bot_order_payment_messages
+                (order_id,user_id,message_id,created_at,deleted_at)
+            VALUES (%s,%s,%s,NOW(),NULL)
+            ON CONFLICT (order_id,user_id,message_id)
+            DO UPDATE SET deleted_at=NULL
+        """, (order_id, user_id, message_id))
+
+        # Keep the original task payload fields for compatibility with all
+        # existing order recovery and delivery code.
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+               OR payload->>'bot_order_id'=%s
+        """, (json.dumps({
+            "order_message_chat_id": user_id,
+            "order_message_id": message_id
+        }), order_id, order_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("LATEST ORDER DM MESSAGE SAVE FAILED order=%s", order_id)
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+
+# ============================================================
+# 15. FLUTTERWAVE PAYMENT URL
+# ============================================================
+def group_clip_extract_payment_url(result):
+    if isinstance(result,str): return result.strip()
+    if isinstance(result,dict):
+        for key in ("payment_url","link","url","checkout_url"):
+            if result.get(key): return str(result[key]).strip()
+    return None
+
+
+def group_clip_create_payment_link(user_id,order_id,amount,display_title):
+    helper = globals().get("create_flutterwave_payment")
+    if not callable(helper):
+        raise RuntimeError("create_flutterwave_payment() bai samu ba a main bot.")
+    result = helper(int(user_id),str(order_id),int(amount),str(display_title))
+    url = group_clip_extract_payment_url(result)
+    if not url:
+        raise RuntimeError("Flutterwave helper bai dawo da payment URL da aka gane ba.")
+    return url
+
+
+# ============================================================
+# 16. MOVIE CHECKER — SEND USER VIDEO + PENDING + CHANGE BUTTON
+# ============================================================
+def group_clip_checker_caption(payload,movie_title,movie_year,order_id):
+    full_name = (str(payload.get("first_name") or "")+" "+str(payload.get("last_name") or "")).strip() or "Unknown"
+    username = "@"+str(payload["username"]) if payload.get("username") else "No username"
+    return ("<b>🎬 AI MOVIE ORDER — PENDING</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>User:</b> {group_clip_safe(full_name)}\n<b>Username:</b> {group_clip_safe(username)}\n"
+        f"<b>User ID:</b> <code>{int(payload.get('user_id') or 0)}</code>\n"
+        f"<b>Movie:</b> {group_clip_safe(movie_title)}\n<b>Year:</b> {int(movie_year)}\n"
+        f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+        "<b>Status:</b> ⏳ PENDING ORDER\n━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>Admin: ka duba ko fim din da aka zaba shi ne daidai.</i>")
+
+
+def group_clip_send_checker_pending(payload,order_id,movie_title,movie_year):
+    if not MOVIE_CHECKER:
+        raise RuntimeError("MOVIE_CHECKER bai da Telegram group ID. Duba CONFIGURATION a saman AIfims.py.")
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton("🔄 Change Movie",callback_data=f"changer:{order_id}"))
+    sent = bot.copy_message(
+        chat_id=MOVIE_CHECKER,from_chat_id=int(payload["telegram_chat_id"]),
+        message_id=int(payload["telegram_message_id"]),
+        caption=group_clip_checker_caption(payload,movie_title,movie_year,order_id),
+        parse_mode="HTML",reply_markup=keyboard)
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE bot_order SET checker_chat_id=%s,checker_message_id=%s WHERE id=%s",
+                    (MOVIE_CHECKER,sent.message_id,str(order_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("FAILED TO SAVE CHECKER MESSAGE IDS")
+        raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+    return sent
+
+
+# ============================================================
+# 17. SEND PAYMENT LINK TO CUSTOMER
+# ============================================================
+def group_clip_company_label(movie_title, selected_items):
+    names = [x.get("_company") or group_clip_detect_company(x.get("title") or "") for x in selected_items]
+    title_company = group_clip_detect_company(movie_title)
+    if title_company:
+        names.append(title_company)
+    names = [x for x in names if x]
+    if names:
+        known = [x for x in names if x.casefold() in {v.casefold() for v in AI_MOVIE_COMPANY_PRIORITY}]
+        if known:
+            return min(known, key=lambda x: next(i for i,v in enumerate(AI_MOVIE_COMPANY_PRIORITY) if v.casefold()==x.casefold()))
+        return names[0]
+    return "Complete"
+
+
+def group_clip_payment_caption(amount, company_label):
+    return ("<b> You can buy full movie now</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Complete</b>       │  <b>Fassarar {group_clip_safe(company_label)}</b>\n"
+            f"<b>Amount</b>          │  <b>₦{int(amount):,}</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "Biya yanzu domin samun cikakken fim ɗin.\n\n"
+            "<b>Click here 👇👇</b>")
+
+
+def group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_year,payment_url,
+                                    payload=None,selected_items=None):
+    group_clip_delete_previous_order_message(order_id, user_id)
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton("💳 Pay ₦%s" % f"{int(amount):,}",url=payment_url,style="primary"))
+    keyboard.add(types.InlineKeyboardButton("👛 Pay with Wallet",callback_data=f"walletpay:{order_id}",style="success"))
+    company_label = group_clip_company_label(movie_title, selected_items or [])
+    caption = group_clip_payment_caption(amount,company_label)
+    if payload and payload.get("telegram_chat_id") and payload.get("telegram_message_id"):
+        sent = bot.copy_message(chat_id=int(user_id),from_chat_id=int(payload["telegram_chat_id"]),
+                                message_id=int(payload["telegram_message_id"]),caption=caption,
+                                parse_mode="HTML",reply_markup=keyboard)
+    else:
+        sent = bot.send_message(int(user_id),caption,parse_mode="HTML",reply_markup=keyboard)
+    group_clip_save_order_message(order_id, user_id, sent)
+    return sent
+
+
+def group_clip_pending_count(user_id):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM bot_order WHERE user_id=%s AND paid=0 AND type='AI order'",(int(user_id),))
+        return int(cur.fetchone()[0] or 0)
+    finally:
+        if cur: cur.close()
+        conn.close()
+
+
+def group_clip_send_pending_limit_notice(message):
+    """Stop a new submission before creating a task when 10 unpaid AI orders exist."""
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton(
+        "View Orders", callback_data="ai_view_orders", style="success"
+    ))
+    caption = (
+        "<b>BAZA'A SAKE KARBAR VIDEO KO HOTO DAGA GAREKA</b>\\n"
+        "<b>HAR SAI KA KAMMALA BIYAN PENDING ORDERS DINKA</b>"
+    )
+    return bot.copy_message(
+        chat_id=int(message.from_user.id),
+        from_chat_id=int(message.chat.id),
+        message_id=int(message.message_id),
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=keyboard
+    )
+
+
+def group_clip_send_pending_block(message, task_id):
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton("View Orders",callback_data="ai_view_orders",style="success"))
+    caption = ("<b>BAZA'A SAKE KARBAR VIDEO DAGA GAREKA</b>\n"
+               "<b>HAR SAI KA KAMMALA BIYAN PENDING ORDERS DINKA</b>")
+    sent = bot.copy_message(chat_id=message.from_user.id,from_chat_id=message.chat.id,
+                             message_id=message.message_id,caption=caption,
+                             parse_mode="HTML",reply_markup=keyboard)
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW() WHERE task_id=%s",
+                    (json.dumps({"pending_blocked":True,"bot1_delivered":True,"blocked_dm_chat_id":sent.chat.id,
+                                 "blocked_dm_message_id":sent.message_id}),str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+    return sent
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data == "ai_view_orders"))
+def group_clip_view_pending_orders(call):
+    user_id = int(call.from_user.id)
+    try:
+        loading_keyboard = types.InlineKeyboardMarkup()
+        loading_keyboard.add(types.InlineKeyboardButton(
+            "⏳ Ana loda orders...", callback_data="ai_view_orders", style="primary"
+        ))
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=loading_keyboard
+            )
+        except Exception:
+            logging.exception("VIEW ORDERS LOADING BUTTON UPDATE FAILED")
+        bot.answer_callback_query(call.id, "Ana loda pending orders ɗinka...")
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute("""
+                SELECT o.id,o.amount,o.task_id,o.selected_movie_title,o.selected_movie_year,
+                       t.payload
+                FROM bot_order o LEFT JOIN tasks t ON t.task_id=o.task_id
+                WHERE o.user_id=%s AND o.paid=0 AND o.type='AI order'
+                ORDER BY o.created_at ASC
+            """, (user_id,))
+            orders = cur.fetchall() or []
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            logging.exception("VIEW ORDERS MESSAGE DELETE FAILED")
+
+        if not orders:
+            bot.send_message(user_id, "Babu pending orders a yanzu.")
+            return
+
+        sent_count = 0
+        failures = []
+        for order in orders:
+            oid = str(order["id"])
+            try:
+                payload = group_clip_json_dict(order.get("payload"))
+                old_dm_id = payload.get("blocked_dm_message_id")
+                if old_dm_id:
+                    try:
+                        bot.delete_message(user_id, int(old_dm_id))
+                    except Exception:
+                        logging.info("OLD PENDING BLOCK NOTICE NOT DELETED user=%s message=%s",
+                                     user_id, old_dm_id)
+
+                amount = int(order["amount"] or 0)
+                title = order.get("selected_movie_title") or "Complete"
+                year = int(order.get("selected_movie_year") or 0)
+                link = group_clip_create_payment_link(
+                    user_id, oid, amount, f"{title} ({year})"
+                )
+                group_clip_delete_previous_order_message(oid, user_id)
+                sent = group_clip_send_payment_to_user(
+                    user_id, oid, amount, title, year, link, payload=payload
+                )
+                group_clip_save_order_message(oid, user_id, sent)
+                sent_count += 1
+            except Exception as order_error:
+                logging.exception("VIEW PENDING ORDER FAILED user=%s order=%s", user_id, oid)
+                failures.append((oid, str(order_error)[:500]))
+            # Avoid hammering Telegram when a customer has many pending orders.
+            time.sleep(1.0)
+
+        if failures:
+            details = "\n".join(
+                f"Order: {oid} — {reason}" for oid, reason in failures[:15]
+            )
+            try:
+                bot.send_message(
+                    CLIP_ADMIN_ID,
+                    "<b>⚠️ VIEW PENDING ORDERS — PARTIAL FAILURE</b>\n"
+                    f"<b>User ID:</b> <code>{user_id}</code>\n"
+                    f"<b>Successfully sent:</b> {sent_count}/{len(orders)}\n"
+                    f"<b>Failed:</b> {len(failures)}\n\n"
+                    f"<code>{group_clip_safe(details)[:3000]}</code>",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                logging.exception("VIEW PENDING ORDERS ADMIN ERROR NOTICE FAILED")
+
+    except Exception as error:
+        logging.exception("VIEW PENDING AI ORDERS FAILED user=%s", user_id)
+        try:
+            bot.send_message(
+                CLIP_ADMIN_ID,
+                "<b>❌ VIEW PENDING ORDERS — SYSTEM ERROR</b>\\n"
+                f"<b>User ID:</b> <code>{user_id}</code>\\n"
+                f"<code>{group_clip_safe(str(error)[:3000])}</code>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            logging.exception("VIEW PENDING ORDERS SYSTEM ERROR ADMIN NOTICE FAILED")
+
+
+
+def group_clip_delete_user_submission(payload):
+    """Delete the customer's original DM video and its acknowledgement."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload.get("user_id") or 0)
+    video_chat_id = int(payload.get("user_video_chat_id") or user_id)
+    video_message_id = payload.get("user_video_message_id")
+    ack_chat_id = int(payload.get("ack_chat_id") or user_id)
+    ack_message_id = payload.get("ack_message_id")
+
+    if video_message_id:
+        try:
+            bot.delete_message(video_chat_id, int(video_message_id))
+        except Exception:
+            logging.exception("FAILED TO DELETE CUSTOMER ORIGINAL VIDEO")
+    if ack_message_id:
+        try:
+            bot.delete_message(ack_chat_id, int(ack_message_id))
+        except Exception:
+            logging.exception("FAILED TO DELETE CUSTOMER VIDEO ACKNOWLEDGEMENT")
+
+    # Also remove the temporary "AI could not find it / sent to admin"
+    # video-copy acknowledgement after the admin makes the final Babu decision.
+    not_found_ack_chat_id = int(payload.get("not_found_ack_chat_id") or user_id)
+    not_found_ack_message_id = payload.get("not_found_ack_message_id")
+    if not_found_ack_message_id:
+        try:
+            bot.delete_message(
+                not_found_ack_chat_id,
+                int(not_found_ack_message_id)
+            )
+        except Exception:
+            logging.exception("FAILED TO DELETE NOT-FOUND ADMIN-REVIEW ACKNOWLEDGEMENT")
+
+
+def group_clip_send_ai_not_identified_to_user(payload):
+    """Tell the user that AI could not identify the movie in our catalogue."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload["user_id"])
+    caption = (
+        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
+        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; idan akwai fim din zan sanar da kai.</b>\n\n"
+        "<b>Mun gode sosai 🙏</b>"
+    )
+
+    sent = bot.copy_message(
+        chat_id=user_id,
+        from_chat_id=int(payload["telegram_chat_id"]),
+        message_id=int(payload["telegram_message_id"]),
+        caption=caption,
+        parse_mode="HTML"
+    )
+    group_clip_delete_user_submission(payload)
+    return sent
+
+
+def group_clip_send_not_found_to_user(payload):
+    """Tell the user the checker admin confirmed that the movie is unavailable."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload["user_id"])
+    caption = (
+        "<b>Kayi hakuri, Admin ya duba kuma ya tabbatar mana cewa babu wannan fim din a garemu (Bamu dashi).</b>\n\n"
+        "<b>Mun gode da amfani da AlgaitaBot🙏</b>"
+    )
+
+    # Copy the exact submitted video first, then remove the original DM video
+    # and acknowledgement. This preserves the association with this request.
+    sent = bot.copy_message(
+        chat_id=user_id,
+        from_chat_id=int(payload["telegram_chat_id"]),
+        message_id=int(payload["telegram_message_id"]),
+        caption=caption,
+        parse_mode="HTML"
+    )
+    group_clip_delete_user_submission(payload)
+    return sent
+
+
+def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_id):
+    if not MOVIE_CHECKER:
+        raise RuntimeError("MOVIE_CHECKER bai da Telegram group ID. Duba CONFIGURATION a saman AIfims.py.")
+    full_name = (str(payload.get("first_name") or "") + " " +
+                 str(payload.get("last_name") or "")).strip() or "Unknown"
+    caption = (
+        "<b>🔎 AI MOVIE — ADMIN REVIEW REQUIRED</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>User:</b> {group_clip_safe(full_name)}\n"
+        f"<b>User ID:</b> <code>{int(payload.get('user_id') or 0)}</code>\n"
+        f"<b>AI title:</b> {group_clip_safe(movie_title)}\n"
+        f"<b>Year:</b> {int(movie_year)}\n"
+        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+        "<b>Status:</b> ⚠️ NOT FOUND IN MOVIE DATABASE\n"
+        "Admin: a duba ko akwai wannan fim ko a yi masa rajista."
+    )
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.row(
+        types.InlineKeyboardButton("Akwai ✅", callback_data=f"aireview_yes:{task_id}"),
+        types.InlineKeyboardButton("Babu ❌", callback_data=f"aireview_no:{task_id}")
+    )
+    return bot.copy_message(chat_id=MOVIE_CHECKER,
+                            from_chat_id=int(payload["telegram_chat_id"]),
+                            message_id=int(payload["telegram_message_id"]),
+                            caption=caption,parse_mode="HTML",
+                            reply_markup=keyboard)
+
+
+def group_clip_mark_task_not_found(
+    task_id,
+    checker_message_id=None,
+    not_found_ack_message_id=None,
+    user_id=None
+):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb, updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps({
+            "bot1_delivered": True, "movie_order_created": False,
+            "movie_not_found": True, "checker_message_id": checker_message_id,
+            "checker_chat_id": MOVIE_CHECKER if checker_message_id else None,
+            "not_found_ack_chat_id": int(user_id) if user_id else None,
+            "not_found_ack_message_id": not_found_ack_message_id
+        }), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("FAILED TO MARK NOT-FOUND TASK")
+        raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+
+
+# ============================================================
+# 18. PROCESS AI RESULT — LOOKUP -> SELECT -> ORDER -> CHECKER -> PAY
+# Recovery: if an order already exists, continue the unfinished delivery
+# instead of returning and leaving that order stuck.
+# ============================================================
+def group_clip_process_completed_task(task_id,payload,result_json):
+    payload = group_clip_json_dict(payload)
+    result_json = group_clip_json_dict(result_json)
+    if not payload or not result_json:
+        raise ValueError("Task payload/result_json babu ko ba su dace ba.")
+    user_id = int(payload["user_id"])
+    group_clip_debug("An samu COMPLETE daga AI — an fara karanta sakamakon", task_id,
+                     {"user_id": user_id, "result_json": result_json})
+
+    # ADMIN_SHORT is a free information-only route. Never enter catalogue
+    # matching, bot_order creation, Flutterwave, wallet, or customer delivery.
+    if str(payload.get("source") or "") == "admin_short":
+        group_clip_admin_short_send_ai_result(task_id, payload, result_json)
+        return
+
+    if str(payload.get("source") or "") == "telegram_private_photo" or str(payload.get("media_type") or "").lower() == "image":
+        photo_system_process_completed_task(task_id, payload, result_json)
+        return
+
+    movie_title,movie_year = group_clip_extract_ai_movie(result_json)
+    group_clip_debug("An samu amsa daga AI", task_id,
+                     {"movie_title": movie_title, "movie_year": movie_year})
+
+    # If the task already has an order, recover the saved selection and resume.
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT id,amount,group_key,selected_movie_title,selected_movie_year,
+                   checker_chat_id,checker_message_id
+            FROM bot_order WHERE task_id=%s ORDER BY created_at DESC LIMIT 1
+        """,(str(task_id),))
+        existing = cur.fetchone()
+    finally:
+        if cur: cur.close()
+        conn.close()
+
+    if existing:
+        order_id = str(existing["id"])
+        amount = int(existing["amount"])
+        movie_title = existing.get("selected_movie_title") or movie_title
+        movie_year = int(existing.get("selected_movie_year") or movie_year)
+        group_clip_debug("An gano tsohon order; ana ci gaba daga inda aka tsaya",task_id,
+                         {"order_id":order_id,"checker_message_id":existing.get("checker_message_id")})
+        checker_message_id = existing.get("checker_message_id")
+        if checker_message_id:
+            checker_message = type("SentMessage", (), {"message_id": int(checker_message_id)})()
+        else:
+            checker_message = group_clip_send_checker_pending(payload,order_id,movie_title,movie_year)
+        # Payment link creation is safe to retry only if the existing helper
+        # creates/returns a valid link for the same order reference.
+        payment_url = group_clip_create_payment_link(
+            user_id,order_id,amount,f"{movie_title} ({movie_year})")
+        payment_message = group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_year,payment_url,
+                                        payload=payload,selected_items=group_clip_fetch_items_for_group_keys([existing.get("group_key")]) if existing.get("group_key") else [])
+        group_clip_delete_user_submission(payload)
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW()
+                WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+            """,(json.dumps({"bot1_delivered":True,"movie_order_created":True,
+                               "bot_order_id":order_id,"checker_message_id":checker_message.message_id,
+                               "checker_chat_id":MOVIE_CHECKER,"order_message_chat_id":user_id,
+                               "order_message_id":getattr(payment_message,"message_id",None)}),str(order_id)))
+            cur.execute("UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW() WHERE task_id=%s",
+                        (json.dumps({"bot1_delivered":True,"movie_order_created":True,"bot_order_id":order_id}),str(task_id)))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur: cur.close()
+            conn.close()
+        group_clip_debug("An kammala recovery na tsohon order",task_id,{"order_id":order_id})
+        return
+
+    group_clip_debug("An shiga binciken sunan a movies_name — All Chat DB", task_id,
+                     {"movie_title": movie_title, "year": movie_year})
+    movie_groups = group_clip_find_movie_group_keys(movie_title,movie_year)
+    if not movie_groups:
+        group_clip_debug("Ba a samu fim din ba — ana sanar da user kuma ana tura bidiyo zuwa Movie Checker",
+                         task_id,{"movie_title":movie_title,"year":movie_year})
+        checker_message = None
+        try:
+            checker_message = group_clip_send_not_found_to_checker(payload,movie_title,movie_year,task_id)
+            group_clip_debug("An tura bidiyon da ba a samu ba zuwa Movie Checker domin admin review",
+                             task_id,{"checker_chat_id":MOVIE_CHECKER,
+                                      "checker_message_id":checker_message.message_id})
+        except Exception:
+            group_clip_debug("An kasa tura not-found video zuwa Movie Checker",task_id,
+                             error=traceback.format_exc())
+        not_found_ack = None
+        try:
+            not_found_ack = group_clip_send_ai_not_identified_to_user(payload)
+            group_clip_debug("An aika sakon rashin samun fim zuwa user a caption na bidiyo",
+                             task_id,{"user_id":user_id,
+                                      "not_found_ack_message_id":getattr(not_found_ack,"message_id",None)})
+        except Exception:
+            group_clip_debug("An kasa aika not-found zuwa user",task_id,error=traceback.format_exc())
+            raise
+        group_clip_mark_task_not_found(
+            task_id,
+            getattr(checker_message,"message_id",None),
+            getattr(not_found_ack,"message_id",None),
+            user_id
+        )
+        return
+
+    group_clip_debug("An samo sunan fim a movies_name",task_id,{"matches":movie_groups})
+    group_keys = [x["group_key"] for x in movie_groups]
+    group_clip_debug("An shiga binciken items — Movie DB",task_id,{"group_keys":group_keys})
+    items = group_clip_fetch_items_for_group_keys(group_keys)
+    group_clip_debug("An dawo da sakamakon items daga Movie DB",task_id,
+                     {"items_count":len(items),
+                      "items":[{"id":x.get("id"),"title":x.get("title"),
+                                "group_key":x.get("group_key"),"has_file_id":bool(x.get("file_id"))}
+                               for x in items[:30]]})
+    selected,reason = group_clip_select_movie_group(movie_groups,items)
+    if not selected:
+        group_clip_debug("An samu sunan fim amma babu file mai file_id — ana sanar da user kuma a tura wa admin",
+                         task_id,{"group_keys":group_keys,"items_count":len(items),
+                                  "movie_title":movie_title,"year":movie_year})
+        checker_message = None
+        try:
+            checker_message = group_clip_send_not_found_to_checker(payload,movie_title,movie_year,task_id)
+            group_clip_debug("An tura bidiyon da babu file zuwa Movie Checker domin admin review",
+                             task_id,{"checker_chat_id":MOVIE_CHECKER,
+                                      "checker_message_id":checker_message.message_id})
+        except Exception:
+            group_clip_debug("An kasa tura bidiyon no-file zuwa Movie Checker",task_id,
+                             error=traceback.format_exc())
+        not_found_ack = None
+        try:
+            not_found_ack = group_clip_send_ai_not_identified_to_user(payload)
+            group_clip_debug("An aika sakon rashin samun file zuwa user a caption na bidiyo",
+                             task_id,{"user_id":user_id,
+                                      "not_found_ack_message_id":getattr(not_found_ack,"message_id",None)})
+        except Exception:
+            group_clip_debug("An kasa aika sakon no-file zuwa user",task_id,error=traceback.format_exc())
+            raise
+        group_clip_mark_task_not_found(
+            task_id,
+            getattr(checker_message,"message_id",None),
+            getattr(not_found_ack,"message_id",None),
+            user_id
+        )
+        return
+
+    group_clip_debug("An zabi fim daga items",task_id,
+                     {"selected_group_key":selected.get("group_key"),"reason":reason,
+                      "company":selected.get("company"),
+                      "selected_items_count":len(selected.get("items",[]))})
+    logging.info("AI MOVIE CHOSEN title=%s year=%s group=%s reason=%s company=%s",
+                 movie_title,movie_year,selected["group_key"],reason,selected.get("company"))
+
+    group_clip_debug("An fara kirkirar order a bot_order da bot_order_items",task_id)
+    order_id,amount,selected_items = group_clip_create_ai_order(
+        task_id,user_id,selected,movie_title,movie_year)
+    group_clip_debug("An kirkiri order cikin nasara",task_id,
+                     {"order_id":order_id,"amount":amount,"selected_items_count":len(selected_items)})
+
+    group_clip_debug("Ana tura bidiyo zuwa Telegram Movie Checker",task_id,
+                     {"checker_chat_id":MOVIE_CHECKER,"order_id":order_id})
+    checker_message = group_clip_send_checker_pending(payload,order_id,movie_title,movie_year)
+    group_clip_debug("An tura bidiyo zuwa Movie Checker; an ajiye message ID",task_id,
+                     {"checker_message_id":checker_message.message_id,"checker_chat_id":MOVIE_CHECKER})
+
+    group_clip_debug("Ana kiran Flutterwave domin samar da payment link",task_id,
+                     {"order_id":order_id,"amount":amount})
+    payment_url = group_clip_create_payment_link(user_id,order_id,amount,
+                                                  f"{movie_title} ({movie_year})")
+    group_clip_debug("Flutterwave ya dawo da payment URL",task_id,
+                     {"order_id":order_id,"url_received":bool(payment_url)})
+    group_clip_debug("Ana aika Pay Now zuwa DM na user",task_id,
+                     {"user_id":user_id,"order_id":order_id})
+    payment_message = group_clip_send_payment_to_user(
+        user_id,order_id,amount,movie_title,movie_year,payment_url,payload=payload,selected_items=selected_items)
+    group_clip_delete_user_submission(payload)
+    group_clip_debug("An aika sakon Pay Now ga user",task_id,
+                     {"user_id":user_id,"telegram_message_id":payment_message.message_id})
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW()
+            WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)
+        """,(json.dumps({"bot1_delivered":True,"movie_order_created":True,
+                           "bot_order_id":order_id,"checker_message_id":checker_message.message_id,
+                           "checker_chat_id":MOVIE_CHECKER,"order_message_chat_id":user_id,
+                           "order_message_id":payment_message.message_id}),str(order_id)))
+        cur.execute("UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,updated_at=NOW() WHERE task_id=%s",
+                    (json.dumps({"bot1_delivered":True,"movie_order_created":True,"bot_order_id":order_id}),str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("FAILED TO MARK TASK DELIVERED %s",task_id)
+        raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+    logging.info("AI MOVIE ORDER SENT: task=%s order=%s",task_id,order_id)
+    group_clip_debug("An kammala duk matakai — user ya samu payment link",task_id,
+                     {"order_id":order_id,"user_id":user_id})
+
+
+# ============================================================
+# ADMIN COMMAND — DELETE ALL UNPAID ORDERS FOR ONE USER
+# Usage:
+# /aioders delete
+# USER_ID
+# Paid orders (paid=1) are never deleted.
+# ============================================================
+
+@bot.message_handler(commands=["aioders"])
+def group_clip_admin_delete_pending_orders(message):
+    if not message.from_user or int(message.from_user.id) != int(CLIP_ADMIN_ID):
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) != 3 or parts[1].casefold() != "delete":
+        bot.reply_to(
+            message,
+            "<b>Amfani:</b>\n"
+            "/aioders delete\n"
+            "USER_ID\n\n"
+            "<b>Misali:</b>\n"
+            "/aioders delete\n"
+            "123456789",
+            parse_mode="HTML"
+        )
+        return
+
+    try:
+        target_user_id = int(parts[2])
+        if target_user_id <= 0:
+            raise ValueError("User ID bai dace ba.")
+
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            # Delete child rows first; the paid=0 filter protects every paid order.
+            cur.execute("""
+                DELETE FROM bot_order_items
+                WHERE order_id IN (
+                    SELECT id FROM bot_order
+                    WHERE user_id=%s AND paid=0
+                )
+            """, (target_user_id,))
+            deleted_items = int(cur.rowcount or 0)
+
+            cur.execute("""
+                DELETE FROM bot_order
+                WHERE user_id=%s AND paid=0
+            """, (target_user_id,))
+            deleted_orders = int(cur.rowcount or 0)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+        bot.reply_to(
+            message,
+            "<b>✅ AN GOGE PENDING ORDERS</b>\n"
+            f"<b>User ID:</b> <code>{target_user_id}</code>\n"
+            f"<b>Orders da aka goge:</b> {deleted_orders}\n"
+            f"<b>Order items da aka goge:</b> {deleted_items}\n"
+            "<b>Paid orders:</b> Ba a taɓa su ba.",
+            parse_mode="HTML"
+        )
+    except ValueError as error:
+        bot.reply_to(message, f"<b>❌ {group_clip_safe(error)}</b>", parse_mode="HTML")
+    except Exception as error:
+        logging.exception("ADMIN DELETE PENDING ORDERS FAILED user=%s", parts[2] if len(parts) > 2 else "unknown")
+        bot.reply_to(
+            message,
+            "<b>❌ An kasa goge pending orders.</b>\n"
+            f"{group_clip_safe(str(error)[:1500])}",
+            parse_mode="HTML"
+        )
+
+
+# ============================================================
+# 19. COMPLETED TASK WORKER — EVENT-DRIVEN SLEEP UNTIL NEW TASK
+# ============================================================
+def group_clip_check_completed_tasks():
+    if not _CLIP_RESULT_DELIVERY_LOCK.acquire(blocking=False):
+        return
+    try:
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT task_id,payload,result_json FROM tasks
+                WHERE status='completed' AND task_type='movie_identification'
+                  AND COALESCE(payload->>'bot1_delivered','false')!='true'
+                ORDER BY completed_at ASC NULLS LAST,created_at ASC LIMIT 100
+            """)
+            rows = cur.fetchall()
+            if rows:
+                group_clip_debug("Worker ya samu completed tasks daga All Chat DB",
+                                 details={"completed_tasks_found":len(rows)})
+        finally:
+            if cur: cur.close()
+            conn.close()
+        for task_id,payload,result_json in rows:
+            try:
+                group_clip_process_completed_task(task_id,payload,result_json)
+            except LookupError as error:
+                logging.warning("AI MOVIE NOT FOUND — TASK %s: %s",task_id,error)
+                group_clip_debug("An samu matsalar lookup — ba a samu fim/file ba",task_id,error=error)
+            except Exception:
+                logging.exception("AI MOVIE ORDER PROCESSING FAILED task=%s",task_id)
+                group_clip_debug("AN SAMU KUSKURE A CIKIN AI MOVIE ORDER PROCESSING",
+                                 task_id,error=traceback.format_exc())
+    finally:
+        _CLIP_RESULT_DELIVERY_LOCK.release()
+
+
+def group_clip_result_worker():
+    logging.info("AIFIMS RESULT WORKER STARTED — EVENT-DRIVEN IDLE SLEEP")
+    group_clip_debug("AIfims result worker ya fara aiki")
+    # One startup check recovers tasks that were already in flight before restart.
+    _CLIP_RESULT_WAKE_EVENT.set()
+    while True:
+        # No database access occurs between wake-ups while the worker is idle.
+        _CLIP_RESULT_WAKE_EVENT.wait()
+        _CLIP_RESULT_WAKE_EVENT.clear()
+        while True:
+            try:
+                # Drain every available COMPLETE result before deciding to sleep.
+                group_clip_check_completed_tasks()
+                has_work = group_clip_has_undelivered_tasks()
+            except Exception:
+                logging.exception("AIFIMS RESULT WORKER ERROR — WILL RETRY")
+                # A DB error must not put the worker permanently to sleep.
+                has_work = True
+
+            if not has_work:
+                # Close the race where a task arrives just as the worker is
+                # about to sleep: task creation sets this event after commit.
+                if _CLIP_RESULT_WAKE_EVENT.is_set():
+                    _CLIP_RESULT_WAKE_EVENT.clear()
+                    continue
+                break
+
+            # Work is still outstanding (including AI jobs not yet COMPLETE).
+            # Keep all result handling awake and check again after 15 seconds,
+            # or immediately if another user submits a task.
+            _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
+            _CLIP_RESULT_WAKE_EVENT.clear()
+
+def group_clip_start_result_worker():
+    global CLIP_RESULT_THREAD_STARTED
+    with _CLIP_RESULT_LOCK:
+        if CLIP_RESULT_THREAD_STARTED:
+            return
+        threading.Thread(target=group_clip_result_worker,daemon=True,
+                         name="AIfimsResultWorker").start()
+        CLIP_RESULT_THREAD_STARTED = True
+        logging.info("AIFIMS RESULT WORKER STARTED")
+
+
+# ============================================================
+# 21. MARK ORDER PAID — CALL FROM VERIFIED FLUTTERWAVE WEBHOOK
+# ============================================================
+def group_clip_mark_ai_order_paid(order_id,verified_reference=None):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT checker_chat_id,checker_message_id,user_id,selected_movie_title,
+                   selected_movie_year,paid FROM bot_order WHERE id=%s LIMIT 1
+        """,(str(order_id),))
+        row = cur.fetchone()
+        if not row:
+            raise LookupError(f"AI order not found: {order_id}")
+        checker_chat_id,checker_message_id,user_id,title,year,paid = row
+        if int(paid or 0) == 1:
+            conn.commit()
+            return True
+        cur.execute("UPDATE bot_order SET paid=1,pay_ref=COALESCE(%s,pay_ref) WHERE id=%s",
+                    (verified_reference,str(order_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("AI ORDER PAID UPDATE FAILED")
+        raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+    # Delete the pending order video/caption from the customer's DM after verified payment.
+    try:
+        conn2 = get_all_chat_db_conn()
+        cur2 = None
+        try:
+            cur2 = conn2.cursor(cursor_factory=RealDictCursor)
+            cur2.execute("SELECT payload FROM tasks WHERE task_id=(SELECT task_id FROM bot_order WHERE id=%s LIMIT 1)",(str(order_id),))
+            task_row = cur2.fetchone()
+        finally:
+            if cur2: cur2.close()
+            conn2.close()
+        saved_payload = group_clip_json_dict(task_row.get("payload") if task_row else {})
+        dm_chat = saved_payload.get("order_message_chat_id")
+        dm_message = saved_payload.get("order_message_id")
+        if dm_chat and dm_message:
+            bot.delete_message(int(dm_chat),int(dm_message))
+    except Exception:
+        logging.exception("PAID ORDER CUSTOMER MESSAGE DELETE FAILED order=%s",order_id)
+    if checker_chat_id and checker_message_id:
+        try:
+            caption = ("<b>🎬 AI MOVIE ORDER</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Movie:</b> {group_clip_safe(title)}\n<b>Year:</b> {int(year or 0)}\n"
+                f"<b>User ID:</b> <code>{int(user_id or 0)}</code>\n"
+                f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+                "<b>Status:</b> ✅ PAID\n━━━━━━━━━━━━━━━━━━━━")
+            bot.edit_message_caption(chat_id=int(checker_chat_id),message_id=int(checker_message_id),
+                                     caption=caption,parse_mode="HTML",reply_markup=None)
+        except Exception:
+            logging.exception("ORDER PAID BUT CHECKER MESSAGE EDIT FAILED order=%s",order_id)
+    return True
+
+
+# ============================================================
+# 22. MAIN GROUP VIDEO RECEIVER — ORIGINAL FLOW PRESERVED
+# ============================================================
+@bot.message_handler(content_types=["video","document"],
+                     func=lambda message: False)
+def bot1_group_video_receiver(message):
+    try:
+        video_info = group_clip_get_video(message)
+        if not video_info or video_info["file_size"] <= 0:
+            return
+        if video_info["file_size"] > CLIP_MAX_SIZE:
+            group_clip_oversize_video(message)
+            return
+        if group_clip_is_adult_caption(message.caption or ""):
+            try: group_clip_send_report(message,video_info)
+            except Exception: logging.exception("ADULT REPORT FAILED")
+            group_clip_remove_and_restrict(message)
+            return
+        try:
+            ack_message = group_clip_send_acknowledgement(message)
+        except Exception:
+            logging.exception("CANNOT SEND ACKNOWLEDGEMENT")
+            group_clip_private_message_failed(message)
+            return
+        try:
+            task_id = group_clip_create_task(message,video_info,ack_message)
+            if not task_id:
+                logging.warning("DUPLICATE GROUP VIDEO MESSAGE %s",message.message_id)
+                return
+            logging.info("GROUP VIDEO ACCEPTED TASK=%s",task_id)
+        except Exception:
+            logging.exception("GROUP VIDEO TASK SAVE FAILED")
+            try:
+                bot.edit_message_caption(chat_id=message.from_user.id,message_id=ack_message.message_id,
+                    caption="<b>An samu tangardar na’ura wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima kaɗan.</b>",
+                    parse_mode="HTML")
+            except Exception: logging.exception("TASK FAILURE NOTICE FAILED")
+            return
+        try:
+            if group_clip_pending_count(message.from_user.id) >= 10:
+                try:
+                    if ack_message:
+                        bot.delete_message(message.from_user.id,ack_message.message_id)
+                except Exception:
+                    pass
+                group_clip_send_pending_block(message,task_id)
+                group_clip_send_random_group_reply(message)
+                group_clip_restrict_user_2_hours(message)
+                return
+        except Exception:
+            logging.exception("PENDING ORDER LIMIT CHECK FAILED")
+        try: group_clip_send_random_group_reply(message)
+        except Exception: logging.exception("RANDOM GROUP REPLY FAILED")
+        group_clip_restrict_user_2_hours(message)
+    except Exception:
+        logging.exception("UNHANDLED MAIN VIDEO HANDLER ERROR")
+        raise
+
+
+# ============================================================
+# 23. START WORKER ONCE AFTER BOT INITIALIZATION
+# ============================================================
+group_clip_start_result_worker()
+
+# ============================================================
+# END AIfims.py
+# ============================================================
+
+
+
+
+# ============================================================
+# Buttons block
+# 20. CHANGE MOVIE — MULTI-OPERATOR INDEPENDENT SESSIONS
+# ============================================================
+
+_CHANGE_MOVIE_SESSIONS = {}       # operator_id -> session
+_CHANGE_MOVIE_ORDER_LOCKS = {}    # order_id -> operator_id
+_CHANGE_MOVIE_LOCK = threading.RLock()
+
+
+def group_clip_change_movie_file_id(message):
+    if getattr(message, "video", None):
+        return message.video.file_id
+    if getattr(message, "document", None):
+        return message.document.file_id
+    return None
+
+
+# ============================================================
+# GET ORIGINAL FILE NAME
+# ============================================================
+
+def group_clip_change_movie_file_name(message):
+
+    if getattr(message, "document", None):
+        return (
+            getattr(message.document, "file_name", None)
+            or "unknown_file"
+        ).strip()
+
+    if getattr(message, "video", None):
+        return (
+            getattr(message.video, "file_name", None)
+            or "unknown_video"
+        ).strip()
+
+    return "unknown_file"
+
+
+def group_clip_change_movie_keyboard(order_id, include_done=False):
+    keyboard = types.InlineKeyboardMarkup()
+
+    if include_done:
+        keyboard.add(types.InlineKeyboardButton(
+            "✅ Done",
+            callback_data=f"changer_done:{order_id}"
+        ))
+
+    keyboard.add(types.InlineKeyboardButton(
+        "❌ Cancel",
+        callback_data=f"changer_cancel:{order_id}"
+    ))
+
+    return keyboard
+
+
+# ------------------------------------------------------------
+# 1. CHANGE MOVIE BUTTON CALLBACK
+# ------------------------------------------------------------
+
+@bot.callback_query_handler(
+    func=lambda call: bool(
+        call.data and call.data.startswith("changer:")
+    )
+)
+def group_clip_change_movie_callback(call):
+    try:
+        if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+            bot.answer_callback_query(
+                call.id,
+                "Wannan button din na MOVIE_CHECKER ne kawai.",
+                show_alert=True
+            )
+            return
+
+        if not call.from_user:
+            bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
+            return
+
+        order_id = call.data.split(":", 1)[1].strip()
+        operator_id = int(call.from_user.id)
+
+        if not order_id:
+            bot.answer_callback_query(call.id, "Order ID bai dace ba.", show_alert=True)
+            return
+
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute("""
+                SELECT paid, checker_chat_id, checker_message_id
+                FROM bot_order
+                WHERE id=%s
+                LIMIT 1
+            """, (order_id,))
+            order = cur.fetchone()
+        finally:
+            cur.close()
+            conn.close()
+
+        if not order:
+            bot.answer_callback_query(call.id, "Ba a samu order din ba.", show_alert=True)
+            return
+
+        paid, checker_chat_id, checker_message_id = order
+
+        if int(paid or 0) == 1:
+            bot.answer_callback_query(
+                call.id,
+                "An riga an biya order din. Ba za a iya canza fim ba.",
+                show_alert=True
+            )
+            return
+
+        if int(checker_chat_id or 0) != int(MOVIE_CHECKER):
+            bot.answer_callback_query(
+                call.id,
+                "Wannan order ba na MOVIE_CHECKER ba ne.",
+                show_alert=True
+            )
+            return
+
+        with _CHANGE_MOVIE_LOCK:
+            if operator_id in _CHANGE_MOVIE_SESSIONS:
+                bot.answer_callback_query(
+                    call.id,
+                    "Kana da wani aikin Change Movie da kake yi. Ka gama ko ka yi Cancel tukuna.",
+                    show_alert=True
+                )
+                return
+
+            current_operator = _CHANGE_MOVIE_ORDER_LOCKS.get(order_id)
+            if current_operator is not None:
+                bot.answer_callback_query(
+                    call.id,
+                    "Wani ya riga ya fara aikin wannan order. Ka jira ya gama.",
+                    show_alert=True
+                )
+                return
+
+            _CHANGE_MOVIE_ORDER_LOCKS[order_id] = operator_id
+            _CHANGE_MOVIE_SESSIONS[operator_id] = {
+                "order_id": order_id,
+                "file_id": None,
+                "file_name": None,
+                "file_type": None,
+                "files": [],
+                "stage": "awaiting_title",
+                "upload_message_id": None,
+                "checker_message_id": checker_message_id,
+            }
+
+        group_clip_debug("CHANGE_MOVIE_SESSION_CREATED", details={
+            "operator_id": operator_id, "order_id": order_id,
+            "session_keys": list(_CHANGE_MOVIE_SESSIONS.get(operator_id, {}).keys())
+        })
+        bot.answer_callback_query(call.id, "An bude maka session.")
+        bot.send_message(
+            MOVIE_CHECKER,
+            "🎬 <b>CHANGE MOVIE SESSION</b>\n\n"
+            "Da farko ka turo sunan fim tare da shekararsa.\n"
+            "Idan an samu fim guda tabbatacce, za a sauya group_key.\n"
+            "Idan an samu rudani ko ba a samu ba, sai ka turo File/Video da yawa, sannan Done.\n\n"
+            "Idan ka yi kuskure, danna <b>Cancel</b>.\n\n"
+            f"🆔 Order: <code>{group_clip_safe(order_id)}</code>\n"
+            f"👤 Mai aiki: {group_clip_safe(group_clip_user_name(call.from_user))}",
+            parse_mode="HTML",
+            reply_markup=group_clip_change_movie_keyboard(order_id)
+        )
+        logging.info(
+            "CHANGE MOVIE STARTED order=%s operator=%s",
+            order_id, operator_id
+        )
+
+    except Exception:
+        logging.exception("CHANGE MOVIE CALLBACK FAILED")
+        try:
+            bot.answer_callback_query(
+                call.id, "An samu matsala wajen bude session.", show_alert=True
+            )
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------
+# CHANGE MOVIE TITLE LOOKUP — REUSE MOVIES_NAME / ITEMS MATCHER
+# ------------------------------------------------------------
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: bool(message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _CHANGE_MOVIE_SESSIONS)
+)
+def group_clip_change_movie_receive_title(message):
+    operator_id = int(message.from_user.id)
+    value = (message.text or "").strip()
+    with _CHANGE_MOVIE_LOCK:
+        session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+        if not session or session.get("stage") != "awaiting_title":
+            return
+        order_id = str(session.get("order_id"))
+    try:
+        selected, reason = group_clip_ai_review_find_items_by_title(value)
+    except Exception:
+        logging.exception("CHANGE MOVIE TITLE LOOKUP FAILED order=%s", order_id)
+        bot.reply_to(message, "An samu matsala wajen binciken sunan. Ka sake gwadawa ko ka turo file.")
+        return
+    if reason == "matched":
+        conn = get_all_chat_db_conn(); cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT paid,amount FROM bot_order WHERE id=%s FOR UPDATE", (order_id,))
+            order = cur.fetchone()
+            if not order or int(order[0] or 0) == 1:
+                raise ValueError("Order ba ya nan ko an riga an biya shi.")
+            cur.execute("DELETE FROM bot_order_items WHERE order_id=%s", (order_id,))
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            for item in selected["items"]:
+                cur.execute("""INSERT INTO bot_order_items(order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(order_id,item_id) DO NOTHING""",
+                    (order_id,int(item["id"]),item["file_id"],int(item.get("price") or order[1] or 0),
+                     item.get("file_name"),selected["group_key"]))
+            cur.execute("""UPDATE bot_order SET group_key=%s,item_id=%s,selected_movie_title=%s
+                WHERE id=%s""", (selected["group_key"],int(selected["items"][0]["id"]),
+                                   str(selected["items"][0].get("title") or value),order_id))
+            conn.commit()
+        except Exception:
+            conn.rollback(); logging.exception("CHANGE MOVIE DIRECT GROUP UPDATE FAILED")
+            bot.reply_to(message, "Ba a iya sabunta order ba. Ba a canza tsohon order ba.")
+            return
+        finally:
+            if cur: cur.close()
+            conn.close()
+        with _CHANGE_MOVIE_LOCK:
+            _CHANGE_MOVIE_SESSIONS.pop(operator_id, None)
+            _CHANGE_MOVIE_ORDER_LOCKS.pop(order_id, None)
+        bot.reply_to(message, "✅ An samo fim ɗin a database kuma an sauya group_key na order. Farashin order bai canza ba.")
+        return
+    with _CHANGE_MOVIE_LOCK:
+        session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+        if session:
+            session["stage"] = "collecting_files"
+            session["requested_title"] = value
+    if reason == "ambiguous":
+        prompt = "⚠️ An samu zaɓuɓɓuka fiye da ɗaya. Ba zan yi hasashe ba. Ka turo file/video ɗin da ya dace, sannan Done."
+    else:
+        prompt = "Ba a samu tabbataccen fim ɗin a items ba. Ka turo file/video ɗin, za ka iya turo da yawa, sannan Done."
+    bot.reply_to(message, prompt)
+
+
+# ------------------------------------------------------------
+# 2. RECEIVE FILE / VIDEO — OPERATOR SESSION ONLY
+# ------------------------------------------------------------
+
+def group_clip_change_movie_accept_upload(message):
+    """Strictly accept uploads from MOVIE_CHECKER only; log all decisions."""
+    try:
+        if not message or not message.chat or int(message.chat.id) != int(MOVIE_CHECKER):
+            return False
+        if not message.from_user or getattr(message.from_user, "is_bot", False):
+            group_clip_debug("UPLOAD_REJECTED_NO_HUMAN_OPERATOR", details={"chat_id": message.chat.id})
+            return False
+        operator_id = int(message.from_user.id)
+        with _CHANGE_MOVIE_LOCK:
+            has_change = operator_id in _CHANGE_MOVIE_SESSIONS
+            has_ai_review = operator_id in _AI_REVIEW_SESSIONS
+            session = dict(_CHANGE_MOVIE_SESSIONS.get(operator_id) or {})
+        accepted = bool(has_change and not has_ai_review)
+        group_clip_debug(
+            "UPLOAD_FILTER_ACCEPTED" if accepted else "UPLOAD_FILTER_REJECTED",
+            details={"chat_id": message.chat.id, "message_id": message.message_id,
+                     "operator_id": operator_id, "content_type": getattr(message, "content_type", None),
+                     "has_change_session": has_change, "has_ai_review_session": has_ai_review,
+                     "order_id": session.get("order_id"), "session_has_file": bool(session.get("file_id"))}
+        )
+        return accepted
+    except Exception:
+        logging.exception("MOVIE CHECKER UPLOAD FILTER FAILED")
+        return False
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=group_clip_change_movie_accept_upload
+)
+def group_clip_change_movie_receive_file(message):
+    operator_id = int(message.from_user.id)
+    try:
+        group_clip_debug("CHANGE_MOVIE_UPLOAD_HANDLER_ENTERED", details={
+            "chat_id": message.chat.id, "message_id": message.message_id,
+            "operator_id": operator_id, "content_type": getattr(message, "content_type", None),
+            "has_video": bool(getattr(message, "video", None)),
+            "has_document": bool(getattr(message, "document", None))
+        })
+        with _CHANGE_MOVIE_LOCK:
+            session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+            if not session:
+                group_clip_debug("CHANGE_MOVIE_UPLOAD_NO_SESSION", details={"operator_id": operator_id})
+                return
+            file_id = group_clip_change_movie_file_id(message)
+            if not file_id:
+                group_clip_debug("CHANGE_MOVIE_UPLOAD_NO_FILE_ID", details={"message_id": message.message_id})
+                return
+            file_name = group_clip_change_movie_file_name(message)
+            file_type = "video" if message.video else "document"
+            session.setdefault("files", []).append({
+                "file_id": str(file_id), "file_name": str(file_name),
+                "file_type": file_type, "upload_message_id": int(message.message_id)
+            })
+            session["file_id"] = file_id
+            session["file_name"] = file_name
+            session["file_type"] = file_type
+            session["upload_message_id"] = int(message.message_id)
+            order_id = session["order_id"]
+            file_count = len(session["files"])
+        group_clip_debug("CHANGE_MOVIE_FILE_STORED_IN_SESSION", details={
+            "operator_id": operator_id, "order_id": order_id, "file_name": file_name,
+            "file_type": session.get("file_type"), "file_id_length": len(str(file_id)),
+            "upload_message_id": message.message_id
+        })
+        sent = bot.send_message(
+            MOVIE_CHECKER,
+            f"📥 <b>An karɓi file na {file_count}.</b>\n\n"
+            f"📄 <b>File name:</b> <code>{group_clip_safe(file_name)}</code>\n\n"
+            "Za ka iya ci gaba da turo sauran files. Danna <b>Done</b> idan ka gama.\n"
+            "Idan ka yi kuskure, danna Cancel.",
+            parse_mode="HTML",
+            reply_markup=group_clip_change_movie_keyboard(order_id, include_done=True)
+        )
+        group_clip_debug("CHANGE_MOVIE_UPLOAD_ACK_SENT", details={
+            "order_id": order_id, "checker_chat_id": sent.chat.id,
+            "ack_message_id": sent.message_id
+        })
+    except Exception:
+        logging.exception("CHANGE MOVIE FILE RECEIVE FAILED")
+        group_clip_debug("CHANGE_MOVIE_FILE_RECEIVE_EXCEPTION", details={
+            "operator_id": operator_id, "message_id": getattr(message, "message_id", None)
+        }, error=traceback.format_exc())
+        try:
+            bot.send_message(MOVIE_CHECKER, "❌ An samu kuskure wajen karɓar file. An aika debug zuwa admin.")
+        except Exception:
+            logging.exception("CHANGE MOVIE RECEIVE ERROR NOTICE FAILED")
+
+
+
+# ------------------------------------------------------------
+# 3. DONE — SAVE NEW FILE_ID AND FILE_NAME TO bot_order_items
+# ------------------------------------------------------------
+
+@bot.callback_query_handler(
+    func=lambda call: bool(
+        call.data and call.data.startswith("changer_done:")
+    )
+)
+def group_clip_change_movie_done_callback(call):
+    """Replace the order's complete file set with all checker uploads."""
+    try:
+        if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+            bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+            return
+        if not call.from_user:
+            bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
+            return
+
+        order_id = call.data.split(":", 1)[1].strip()
+        operator_id = int(call.from_user.id)
+        with _CHANGE_MOVIE_LOCK:
+            session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+            if (not session or session.get("order_id") != order_id
+                    or _CHANGE_MOVIE_ORDER_LOCKS.get(order_id) != operator_id):
+                bot.answer_callback_query(call.id, "Wannan session ba naka ba ne.", show_alert=True)
+                return
+            files = list(session.get("files") or [])
+            if not files and session.get("file_id"):
+                files = [{"file_id": session["file_id"],
+                          "file_name": session.get("file_name") or "unknown_file"}]
+        if not files:
+            bot.answer_callback_query(call.id, "Ka turo file daya ko fiye kafin Done.", show_alert=True)
+            return
+
+        group_key = "MC-CHANGE-" + uuid.uuid4().hex.upper()
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ALTER COLUMN item_id DROP NOT NULL")
+            cur.execute("SELECT paid,checker_chat_id,amount FROM bot_order WHERE id=%s FOR UPDATE", (order_id,))
+            order = cur.fetchone()
+            if not order:
+                raise ValueError("Ba a samu order din ba.")
+            paid, checker_chat_id, amount = order
+            if int(paid or 0) == 1:
+                raise ValueError("An riga an biya order din; ba za a iya canza shi ba.")
+            if int(checker_chat_id or 0) != int(MOVIE_CHECKER):
+                raise ValueError("Order din ba na MOVIE_CHECKER ba ne.")
+
+            # Keep the existing order/payment record and amount; replace only its files.
+            cur.execute("DELETE FROM bot_order_items WHERE order_id=%s", (order_id,))
+            for uploaded in files:
+                cur.execute("""INSERT INTO bot_order_items
+                    (order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES (%s,NULL,%s,%s,%s,%s)""",
+                    (order_id, str(uploaded.get("file_id")), int(amount or 0),
+                     str(uploaded.get("file_name") or "unknown_file"), group_key))
+            cur.execute("UPDATE bot_order SET group_key=%s WHERE id=%s", (group_key, order_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if cur: cur.close()
+            conn.close()
+
+        with _CHANGE_MOVIE_LOCK:
+            _CHANGE_MOVIE_SESSIONS.pop(operator_id, None)
+            _CHANGE_MOVIE_ORDER_LOCKS.pop(order_id, None)
+        bot.answer_callback_query(call.id, "An sabunta files din order cikin nasara.")
+        bot.send_message(
+            MOVIE_CHECKER,
+            "✅ <b>CHANGE MOVIE COMPLETED</b>\n"
+            f"An adana files {len(files)} a <code>bot_order_items</code>.\n"
+            f"Group key: <code>{group_clip_safe(group_key)}</code>\n"
+            "Farashin order bai canza ba.",
+            parse_mode="HTML"
+        )
+        logging.info("CHANGE MOVIE COMPLETED order=%s operator=%s files=%s group=%s",
+                     order_id, operator_id, len(files), group_key)
+    except Exception as exc:
+        logging.exception("CHANGE MOVIE DONE FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala. Ba a tabbatar da canjin ba.", show_alert=True)
+            bot.send_message(MOVIE_CHECKER, f"❌ Ba a kammala canjin ba: {group_clip_safe(exc)}")
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------
+# 4. CANCEL — RELEASE ONLY THIS OPERATOR'S SESSION
+# ------------------------------------------------------------
+
+@bot.callback_query_handler(
+    func=lambda call: bool(
+        call.data and call.data.startswith("changer_cancel:")
+    )
+)
+def group_clip_change_movie_cancel_callback(call):
+    try:
+        if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+            bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+            return
+
+        if not call.from_user:
+            bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
+            return
+
+        order_id = call.data.split(":", 1)[1].strip()
+        operator_id = int(call.from_user.id)
+
+        with _CHANGE_MOVIE_LOCK:
+            session = _CHANGE_MOVIE_SESSIONS.get(operator_id)
+            if (
+                not session
+                or session.get("order_id") != order_id
+                or _CHANGE_MOVIE_ORDER_LOCKS.get(order_id) != operator_id
+            ):
+                bot.answer_callback_query(
+                    call.id,
+                    "Wannan session ba naka ba ne.",
+                    show_alert=True
+                )
+                return
+
+            _CHANGE_MOVIE_SESSIONS.pop(operator_id, None)
+            _CHANGE_MOVIE_ORDER_LOCKS.pop(order_id, None)
+
+        bot.answer_callback_query(call.id, "An soke aikinka.")
+        bot.send_message(
+            MOVIE_CHECKER,
+            "❌ An soke wannan Change Movie session.\n"
+            "Yanzu za ka iya sake danna Change Movie daga farko."
+        )
+        logging.info(
+            "CHANGE MOVIE CANCELLED order=%s operator=%s",
+            order_id, operator_id
+        )
+
+    except Exception:
+        logging.exception("CHANGE MOVIE CANCEL FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala.", show_alert=True)
+        except Exception:
+            pass
+
+
+#End button block
+
+
+
+# =============================================================
+# AI PAYMENT WEBHOOK HANDLER
+# FLUTTERWAVE → PAYMENT → NOTIFICATION → DELIVERY → DELETE/EDIT
+# =============================================================
+
+def handle_ai_order_payment(
+    order_id,
+    raw_reference,
+    paid_amount,
+    currency,
+    payload
+):
+
+    try:
+
+        # =====================================================
+        # 1. VALIDATE PAYMENT INFORMATION
+        # =====================================================
+
+        if str(currency).upper() != "NGN":
+            return False
+
+        if int(float(paid_amount or 0)) <= 0:
+            return False
+
+        if not raw_reference or not str(raw_reference).startswith(
+            str(order_id) + "_"
+        ):
+            return False
+
+        # =====================================================
+        # 2. CONNECT TO ALL CHAT DATABASE
+        # =====================================================
+
+        conn = get_all_chat_db_conn()
+        cur = None
+
+        checker_chat_id = None
+        checker_message_id = None
+
+        order_message_chat_id = None
+        order_message_id = None
+
+        try:
+
+            cur = conn.cursor(
+                cursor_factory=RealDictCursor
+            )
+
+            cur.execute(
+                """
+                SELECT
+                    id,
+                    user_id,
+                    amount,
+                    paid,
+                    type,
+                    group_key,
+                    selected_movie_title,
+                    selected_movie_year,
+                    task_id,
+                    checker_chat_id,
+                    checker_message_id
+                FROM bot_order
+                WHERE id=%s
+                LIMIT 1
+                """,
+                (str(order_id),)
+            )
+
+            order = cur.fetchone()
+
+            if not order:
+                return False
+
+            user_id = order.get("user_id")
+
+            expected_amount = int(
+                order.get("amount") or 0
+            )
+
+            already_paid = int(
+                order.get("paid") or 0
+            )
+
+            group_key = order.get("group_key")
+
+            movie_title = (
+                order.get("selected_movie_title")
+                or "AI MOVIE ORDER"
+            )
+
+            movie_year = order.get("selected_movie_year")
+
+            task_id = order.get("task_id")
+
+            checker_chat_id = order.get("checker_chat_id")
+            checker_message_id = order.get("checker_message_id")
+
+            # -------------------------------------------------
+            # FIND CUSTOMER PAYMENT MESSAGE IDs
+            # -------------------------------------------------
+
+            if task_id:
+
+                cur.execute(
+                    """
+                    SELECT payload
+                    FROM tasks
+                    WHERE task_id=%s
+                    LIMIT 1
+                    """,
+                    (str(task_id),)
+                )
+
+                task_row = cur.fetchone()
+
+                if task_row:
+
+                    task_payload = task_row.get("payload")
+
+                    if isinstance(task_payload, str):
+
+                        import json
+
+                        try:
+                            task_payload = json.loads(task_payload)
+                        except Exception:
+                            task_payload = {}
+
+                    if isinstance(task_payload, dict):
+
+                        order_message_chat_id = task_payload.get(
+                            "order_message_chat_id"
+                        )
+
+                        order_message_id = task_payload.get(
+                            "order_message_id"
+                        )
+
+            # -------------------------------------------------
+            # CHECK PAYMENT AMOUNT
+            # -------------------------------------------------
+
+            if int(float(paid_amount)) < expected_amount:
+                return False
+
+            # -------------------------------------------------
+            # CHECK ALREADY PAID
+            # -------------------------------------------------
+
+            if already_paid == 1:
+                return True
+
+            # -------------------------------------------------
+            # MARK AI ORDER AS PAID
+            # -------------------------------------------------
+
+            cur.execute(
+                """
+                UPDATE bot_order
+                SET paid=1,
+                    pay_ref=%s
+                WHERE id=%s
+                  AND paid=0
+                """,
+                (
+                    str(raw_reference),
+                    str(order_id)
+                )
+            )
+
+            updated_rows = cur.rowcount
+
+            if updated_rows != 1:
+
+                conn.rollback()
+                return False
+
+            conn.commit()
+
+        except Exception:
+
+            conn.rollback()
+            logging.exception(
+                "AI HANDLER DATABASE ERROR order=%s",
+                order_id
+            )
+            raise
+
+        finally:
+
+            if cur:
+                cur.close()
+
+            conn.close()
+
+        # =====================================================
+        # 3. GET FULL USER NAME DIRECTLY FROM TELEGRAM
+        # =====================================================
+
+        try:
+
+            telegram_user = bot.get_chat(
+                int(user_id)
+            )
+
+            first_name = str(
+                getattr(telegram_user, "first_name", "") or ""
+            ).strip()
+
+            last_name = str(
+                getattr(telegram_user, "last_name", "") or ""
+            ).strip()
+
+            username = str(
+                getattr(telegram_user, "username", "") or ""
+            ).strip()
+
+            full_name = " ".join(
+                part for part in (first_name, last_name) if part
+            ).strip()
+
+            if not full_name:
+                full_name = "Malam"
+
+        except Exception:
+
+            logging.exception(
+                "AI TELEGRAM USER INFORMATION FAILED user=%s",
+                user_id
+            )
+
+            full_name = "Malam"
+            username = ""
+
+        # =====================================================
+        # 4. FETCH DELIVERY ITEMS
+        # =====================================================
+
+        if not group_key:
+            return False
+
+        delivery_items = ai_order_fetch_delivery_items(
+            order_id=order_id,
+            group_key=group_key
+        )
+
+        # New Movie Checker uploads are stored against this exact task/order.
+        # Use them only when the normal items lookup returned no files.
+        if not delivery_items:
+            delivery_items = ai_order_fetch_manual_review_delivery_items(
+                order_id=order_id
+            )
+
+        if not delivery_items:
+            return False
+
+        # =====================================================
+        # 5. SORT DELIVERY ITEMS
+        # =====================================================
+
+        delivery_items = ai_order_sort_delivery_items(
+            delivery_items
+        )
+
+        total_items = len(delivery_items)
+
+        # =====================================================
+        # 6. GET ORIGINAL ADMIN MOVIE TITLE FOR NOTIFICATION
+        # USE THE TITLE ATTACHED TO THE ACTUAL FILE RECORDS
+        # SAME GROUP KEY = ONE MOVIE WITH ITEM COUNT
+        # =====================================================
+
+        original_admin_title = (
+            delivery_items[0].get("title")
+            or movie_title
+            or "AI MOVIE ORDER"
+        )
+
+        original_admin_title = smart_clean_spaces(
+            str(original_admin_title)
+        )
+
+        if total_items > 1:
+
+            notification_movie_title = (
+                f"{original_admin_title} ({total_items})"
+            )
+
+        else:
+
+            notification_movie_title = original_admin_title
+
+        # =====================================================
+        # 7. PAYMENT NOTIFICATION
+        # MUST BE SENT BEFORE MOVIE DELIVERY
+        # =====================================================
+
+        notification_sent = ai_order_send_payment_notification(
+            user_id=user_id,
+            order_id=order_id,
+            movie_title=notification_movie_title,
+            amount=paid_amount
+        )
+
+        logging.info(
+            "AI PAYMENT NOTIFICATION RESULT order=%s sent=%s",
+            order_id,
+            notification_sent
+        )
+
+        # =====================================================
+        # 8. SEND CONGRATULATORY MESSAGE BEFORE MOVIE
+        # =====================================================
+
+        greeting_message = (
+            "🎉🎊ALHAMDULILAH 🎈😍\n\n"
+            f"Sannu da kokari {full_name} 🥰\n\n"
+            "An karbi biyan ka 🥰\n"
+            "Kuma ga fim din da ka turo Short video dinsa Complete 😍\n"
+            "👇👇👇👇👇👇👇👇👇"
+        )
+
+        try:
+
+            bot.send_message(
+                chat_id=user_id,
+                text=greeting_message
+            )
+
+        except Exception:
+
+            logging.exception(
+                "AI CUSTOMER GREETING FAILED order=%s",
+                order_id
+            )
+
+        # =====================================================
+        # 9. SEND FILES TO USER
+        # RETRY ONCE IF DELIVERY FAILS
+        # =====================================================
+
+        delivered_count = 0
+        failed_count = 0
+
+        for index, item in enumerate(
+            delivery_items,
+            start=1
+        ):
+
+            file_id = item.get("file_id")
+
+            if not file_id:
+
+                failed_count += 1
+
+                logging.error(
+                    "AI DELIVERY FILE ID EMPTY order=%s item=%s",
+                    order_id,
+                    item.get("item_id")
+                )
+
+                continue
+
+            if total_items > 1:
+                caption = ai_order_multi_file_caption(
+                    item=item, item_index=index - 1,
+                    total_items=total_items, order_title=movie_title
+                )
+            else:
+                caption = ai_order_build_caption(
+                    item=item,
+                    item_index=index,
+                    total_items=total_items,
+                    order_title=movie_title
+                )
+
+            file_name = str(
+                item.get("file_name") or ""
+            ).lower()
+
+            video_extensions = (
+                ".mp4",
+                ".mkv",
+                ".mov",
+                ".avi",
+                ".webm",
+                ".m4v"
+            )
+
+            # -------------------------------------------------
+            # FIRST ATTEMPT
+            # -------------------------------------------------
+
+            try:
+
+                if file_name.endswith(video_extensions):
+
+                    bot.send_video(
+                        chat_id=user_id,
+                        video=file_id,
+                        caption=caption,
+                        parse_mode="HTML",
+                        supports_streaming=True
+                    )
+
+                else:
+
+                    bot.send_document(
+                        chat_id=user_id,
+                        document=file_id,
+                        caption=caption,
+                        parse_mode="HTML"
+                    )
+
+                delivered_count += 1
+                continue
+
+            except Exception:
+
+                logging.exception(
+                    "AI DELIVERY FIRST ATTEMPT FAILED "
+                    "order=%s item=%s",
+                    order_id,
+                    item.get("item_id")
+                )
+
+            # -------------------------------------------------
+            # SECOND ATTEMPT — RETRY ONCE
+            # -------------------------------------------------
+
+            try:
+
+                if file_name.endswith(video_extensions):
+
+                    bot.send_video(
+                        chat_id=user_id,
+                        video=file_id,
+                        caption=caption,
+                        parse_mode="HTML",
+                        supports_streaming=True
+                    )
+
+                else:
+
+                    bot.send_document(
+                        chat_id=user_id,
+                        document=file_id,
+                        caption=caption,
+                        parse_mode="HTML"
+                    )
+
+                delivered_count += 1
+
+            except Exception:
+
+                failed_count += 1
+
+                logging.exception(
+                    "AI DELIVERY RETRY FAILED "
+                    "order=%s item=%s",
+                    order_id,
+                    item.get("item_id")
+                )
+
+        # =====================================================
+        # 10. DELIVERY FAILURE — INFORM USER AND ADMIN
+        # =====================================================
+
+        if failed_count > 0:
+
+            admin_username = str(
+                globals().get("ADMIN_USERNAME", "CEOalgaitabot")
+            ).strip().lstrip("@")
+
+            admin_help_url = (
+                f"https://t.me/{admin_username}"
+            )
+
+            help_markup = telebot.types.InlineKeyboardMarkup()
+
+            help_markup.add(
+                telebot.types.InlineKeyboardButton(
+                    text="ADMIN HELP",
+                    url=admin_help_url,
+                    style="primary"
+                )
+            )
+
+            delivery_error_message = (
+                "❌AN SAMU MATSALA WAJEN AIKO FIM DINKA, "
+                "TANGARDAR NA'URA🥹\n"
+                "Dan Allah tuntubi Admin\n"
+                "👇👇"
+            )
+
+            try:
+
+                bot.send_message(
+                    chat_id=user_id,
+                    text=delivery_error_message,
+                    reply_markup=help_markup
+                )
+
+            except Exception:
+
+                logging.exception(
+                    "AI DELIVERY ERROR MESSAGE FAILED user=%s",
+                    user_id
+                )
+
+            # -------------------------------------------------
+            # SEND USER ID ONLY TO ADMIN
+            # -------------------------------------------------
+
+            admin_targets = globals().get("ADMINS") or []
+
+            if not admin_targets:
+
+                single_admin = globals().get("ADMIN_ID")
+
+                if single_admin:
+                    admin_targets = [single_admin]
+
+            for admin_id in admin_targets:
+
+                try:
+
+                    bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            "❌ AI MOVIE DELIVERY FAILED\n\n"
+                            f"User ID: {user_id}\n"
+                            "Customer's movie delivery failed after retry."
+                        )
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI DELIVERY ADMIN ALERT FAILED admin=%s",
+                        admin_id
+                    )
+
+        # =====================================================
+        # 11. SEND THANK YOU MESSAGE AFTER MOVIE DELIVERY
+        # =====================================================
+
+        if delivered_count > 0:
+
+            thank_you_message = (
+                "Mun gode da amfani da AlgaitaBot🙏\n"
+                "Fatan zaka ji dadin kallo, idan kana da korafi "
+                "Tuntubi Admin🤗💚"
+            )
+
+            try:
+
+                bot.send_message(
+                    chat_id=user_id,
+                    text=thank_you_message
+                )
+
+            except Exception:
+
+                logging.exception(
+                    "AI THANK YOU MESSAGE FAILED order=%s",
+                    order_id
+                )
+
+        # =====================================================
+        # 12. DELETE CUSTOMER PAY NOW MESSAGE
+        # AFTER ALL MOVIES ARE DELIVERED
+        # =====================================================
+
+        if delivered_count == total_items and total_items > 0:
+
+            if order_message_chat_id and order_message_id:
+
+                try:
+
+                    bot.delete_message(
+                        chat_id=int(order_message_chat_id),
+                        message_id=int(order_message_id)
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI CUSTOMER PAYMENT MESSAGE DELETE FAILED order=%s",
+                        order_id
+                    )
+
+            # =================================================
+            # 13. EDIT MOVIE CHECKER MESSAGE TO PAID
+            # REMOVE CHANGE MOVIE BUTTON
+            # =================================================
+
+            if checker_chat_id and checker_message_id:
+
+                try:
+
+                    paid_caption = (
+                        "AI MOVIE ORDER — PAID\n\n"
+                        f"User ID: {user_id}\n"
+                        f"Movie: {movie_title}\n"
+                        f"Year: {movie_year or 'N/A'}\n"
+                        f"Order ID: {order_id}\n\n"
+                        "STATUS: PAID"
+                    )
+
+                    bot.edit_message_caption(
+                        chat_id=int(checker_chat_id),
+                        message_id=int(checker_message_id),
+                        caption=paid_caption,
+                        reply_markup=None
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI MOVIE CHECKER MESSAGE EDIT FAILED order=%s",
+                        order_id
+                    )
+
+        # =====================================================
+        # 14. FINAL DELIVERY REPORT
+        # =====================================================
+
+        if delivered_count == total_items:
+
+            logging.info(
+                "AI ORDER COMPLETED order=%s delivered=%s",
+                order_id,
+                delivered_count
+            )
+
+            return True
+
+        logging.warning(
+            "AI ORDER PARTIALLY DELIVERED order=%s delivered=%s failed=%s",
+            order_id,
+            delivered_count,
+            failed_count
+        )
+
+        return False
+
+    except Exception:
+
+        logging.exception(
+            "AI PAYMENT HANDLER FATAL ERROR order=%s",
+            order_id
+        )
+
+        return False
+
+
+# =============================================================
+# AI PAYMENT HANDLER — END
+# =============================================================
+
+
+#Start Asister webhook block
+
+
+# =============================================================
+# AI GET FULL USER NAME DIRECTLY FROM TELEGRAM
+# NOT FROM DATABASE
+# =============================================================
+
+def ai_order_get_telegram_user_info(user_id):
+
+    try:
+
+        telegram_user = bot.get_chat(
+            int(user_id)
+        )
+
+        first_name = str(
+            getattr(telegram_user, "first_name", "") or ""
+        ).strip()
+
+        last_name = str(
+            getattr(telegram_user, "last_name", "") or ""
+        ).strip()
+
+        username = str(
+            getattr(telegram_user, "username", "") or ""
+        ).strip()
+
+        full_name = " ".join(
+            part for part in (first_name, last_name) if part
+        ).strip()
+
+        if not full_name:
+            full_name = "Malam"
+
+        return full_name, username
+
+    except Exception:
+
+        logging.exception(
+            "AI TELEGRAM USER INFORMATION FAILED user=%s",
+            user_id
+        )
+
+        return "Malam", ""
+
+
+# =============================================================
+# AI PAYMENT NOTIFICATION
+# AI_NOTIFICATION IS DEFINED AT THE TOP OF YOUR MAIN FILE
+# =============================================================
+
+def ai_order_send_payment_notification(
+    user_id,
+    order_id,
+    movie_title,
+    amount
+):
+
+    notification_group = globals().get("AI_NOTIFICATION")
+
+    if not notification_group:
+        logging.error("AI_NOTIFICATION GROUP NOT CONFIGURED")
+        return False
+
+    try:
+
+        notification_group = int(notification_group)
+
+        full_name, username = ai_order_get_telegram_user_info(
+            user_id
+        )
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        message = f"""🤖 <b>AI ORDER PAYMENT SUCCESSFUL</b>
+
+👤 <b>Name:</b> {group_clip_safe(full_name)}
+🔗 <b>Username:</b> {group_clip_safe(username or "N/A")}
+🆔 <b>User ID:</b> <code>{int(user_id)}</code>
+
+🎬 <b>Items:</b> {group_clip_safe(movie_title)}
+
+🗃 <b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>
+
+💰 <b>Amount:</b> ₦{int(float(amount))}
+⏰ <b>Time:</b> {now}"""
+
+        bot.send_message(
+            notification_group,
+            message,
+            parse_mode="HTML"
+        )
+
+        return True
+
+    except Exception:
+
+        logging.exception(
+            "AI PAYMENT NOTIFICATION FAILED order=%s",
+            order_id
+        )
+
+        return False
+
+#END
+
+
+# ============================================================
+# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
+# Connection is opened lazily, reused by the same thread, and replaced only
+# when closed/invalid. Three connection attempts are made, 4s apart; then debug is sent and the error is raised.
+# ============================================================
+try:
+    import time as _db_retry_time
+    import threading as _db_retry_threading
+except Exception:
+    pass
+
+_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+
+
+class _PersistentDBCursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._raw.execute(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL execution error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._raw.executemany(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL batch error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def callproc(self, *args, **kwargs):
+        try:
+            return self._raw.callproc(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL procedure error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PersistentDBConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def cursor(self, *args, **kwargs):
+        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+
+    def close(self):
+        # Keep the thread's connection alive for reuse.
+        return None
+
+    def invalidate(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _db_retry_admin_notice(message):
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(int(_db_admin),
+                "🔴 DATABASE CONNECTION ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"{str(message)[:2500]}\n"
+                "An yi ƙoƙarin haɗawa sau 3; tazarar kowanne ƙoƙari daƙiƙa 4.")
+    except Exception:
+        pass
+
+
+def _db_get_persistent_connection(_original_connect):
+    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    if cached is not None:
+        try:
+            if not getattr(cached._raw, "closed", 0):
+                return cached
+        except Exception:
+            pass
+        try:
+            cached.invalidate()
+        except Exception:
+            pass
+        _DB_RETRY_LOCAL.connection = None
+
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            raw = _original_connect()
+            wrapped = _PersistentDBConnection(raw)
+            _DB_RETRY_LOCAL.connection = wrapped
+            return wrapped
+        except Exception as exc:
+            last_error = exc
+            if attempt < 3:
+                _db_retry_time.sleep(4)
+
+    # Stop after round 3 and send one debug notification, rather than retrying
+    # indefinitely or generating hundreds of repeated notices.
+    _db_retry_admin_notice(
+        f"DB connection failed after 3 attempts (4 seconds between attempts). "
+        f"{type(last_error).__name__}: {last_error}"
+    )
+    raise last_error
+
+
+def _install_persistent_db_wrapper(function_name):
+    current = globals().get(function_name)
+    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+        return
+    def _wrapped_connection():
+        return _db_get_persistent_connection(current)
+    _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._original_connection_function = current
+    globals()[function_name] = _wrapped_connection
+
+_install_persistent_db_wrapper("get_all_chat_db_conn")
+_install_persistent_db_wrapper("get_conn")
+
+
+#END BOT 1 A SYSTEM CONTINUE IS DOWN
+
+
+
+# =============================================================
+# AI ORDER — FETCH FILE NAME AND DELIVERY FILES
+# PRIORITY:
+# 1. bot_order_items.file_name
+# 2. items.file_name USING group_key
+# =============================================================
+
+def ai_order_fetch_delivery_items(order_id, group_key):
+    """Read order-owned files first; catalogue lookup is metadata/fallback only."""
+    order_conn = get_all_chat_db_conn()
+    order_cur = None
+    try:
+        order_cur = order_conn.cursor(cursor_factory=RealDictCursor)
+        order_cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+        order_cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+        order_conn.commit()
+        order_cur.execute("""SELECT item_id,file_id,price,file_name,group_key
+            FROM bot_order_items WHERE order_id=%s ORDER BY COALESCE(item_id,0),file_name""",(str(order_id),))
+        purchased = order_cur.fetchall() or []
+        order_cur.execute("SELECT selected_movie_title,group_key FROM bot_order WHERE id=%s",(str(order_id),))
+        order_row = order_cur.fetchone() or {}
+    finally:
+        if order_cur: order_cur.close()
+        order_conn.close()
+
+    # Prefer the catalogue group when it exists: every file under the group_key
+    # belongs to this delivery. Keep order-owned file_id overrides when present.
+    if group_key:
+        movie_conn = get_conn()
+        movie_cur = None
+        try:
+            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("SELECT id,title,file_id,group_key FROM items WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC", (str(group_key),))
+            catalogue_rows = movie_cur.fetchall() or []
+            if catalogue_rows:
+                movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+                if movie_cur.fetchone()[0]:
+                    movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s", (str(group_key),))
+                    catalogue_names = {int(x['id']): x.get('file_name') for x in movie_cur.fetchall()}
+                else:
+                    catalogue_names = {}
+                order_overrides = {int(x['item_id']): x for x in purchased if x.get('item_id') is not None}
+                output = []
+                for item in catalogue_rows:
+                    item_id = int(item['id'])
+                    override = order_overrides.get(item_id) or {}
+                    output.append({
+                        "item_id": item_id,
+                        "file_id": override.get('file_id') or item.get('file_id'),
+                        "title": item.get('title') or str(order_row.get('selected_movie_title') or ''),
+                        "file_name": (override.get('file_name') or catalogue_names.get(item_id) or '').strip(),
+                        "group_key": item.get('group_key')
+                    })
+                return [x for x in output if x.get('file_id')]
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
+
+    # If the group_key is absent from items, deliver the files saved directly
+    # against this order in bot_order_items.
+    if not purchased and group_key:
+        movie_conn = get_conn()
+        movie_cur = None
+        try:
+            movie_cur = movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("""SELECT id,title,file_id,group_key FROM items
+                WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC""",(str(group_key),))
+            rows = movie_cur.fetchall() or []
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+            if movie_cur.fetchone()[0]:
+                movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s",(str(group_key),))
+                names={int(x['id']):x.get('file_name') for x in movie_cur.fetchall()}
+            else: names={}
+            return [{"item_id":x['id'],"file_id":x['file_id'],"title":x.get('title') or '',
+                     "file_name":names.get(int(x['id'])) or '',"group_key":x.get('group_key')} for x in rows]
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
+
+    # For legacy rows, item_id joins to items; new manual rows have NULL item_id and
+    # carry file_name/group_key directly in bot_order_items.
+    ids=[int(x['item_id']) for x in purchased if x.get('item_id') is not None]
+    meta={}
+    if ids:
+        movie_conn=get_conn(); movie_cur=None
+        try:
+            movie_cur=movie_conn.cursor(cursor_factory=RealDictCursor)
+            movie_cur.execute("SELECT id,title,group_key FROM items WHERE id=ANY(%s)",(ids,))
+            meta={int(x['id']):x for x in (movie_cur.fetchall() or [])}
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
+            if movie_cur.fetchone()[0]:
+                movie_cur.execute("SELECT id,file_name FROM items WHERE id=ANY(%s)",(ids,))
+                for x in movie_cur.fetchall():
+                    if int(x['id']) in meta: meta[int(x['id'])]['file_name']=x.get('file_name')
+        finally:
+            if movie_cur: movie_cur.close()
+            movie_conn.close()
+    title=str(order_row.get('selected_movie_title') or '')
+    result=[]
+    for index,row in enumerate(purchased,1):
+        if not row.get('file_id'): continue
+        item_meta=meta.get(int(row['item_id'])) if row.get('item_id') is not None else None
+        result.append({"item_id":row.get('item_id') or index,"file_id":row['file_id'],
+            "title":(item_meta or {}).get('title') or title,
+            "file_name":(row.get('file_name') or (item_meta or {}).get('file_name') or '').strip(),
+            "group_key":row.get('group_key') or (item_meta or {}).get('group_key') or group_key})
+    return result
+
+
+def ai_order_fetch_manual_review_delivery_items(order_id):
+    """
+    Fallback only for files supplied through Movie Checker.
+    The task payload is selected by the exact bot_order.id -> task_id relation.
+    No title-wide or user-wide search is performed.
+    """
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT o.selected_movie_title, o.task_id, t.payload
+            FROM bot_order o
+            JOIN tasks t ON t.task_id=o.task_id
+            WHERE o.id=%s
+            LIMIT 1
+        """, (str(order_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+    if not row:
+        return []
+
+    task_payload = group_clip_json_dict(row.get("payload"))
+    if task_payload.get("manual_review_source") != "operator_files":
+        return []
+
+    saved_files = task_payload.get("manual_review_files")
+    if not isinstance(saved_files, list) or not saved_files:
+        return []
+
+    title = str(
+        row.get("selected_movie_title")
+        or task_payload.get("manual_review_title")
+        or ""
+    ).strip()
+    if not title:
+        return []
+
+    delivery_items = []
+    for index, saved in enumerate(saved_files, start=1):
+        if not isinstance(saved, dict):
+            continue
+        file_id = str(saved.get("file_id") or "").strip()
+        if not file_id:
+            continue
+        file_name = str(saved.get("file_name") or "").strip()
+        file_type = str(saved.get("file_type") or "").strip().lower()
+        if file_type == "video" and not re.search(
+            r"\.(mp4|mkv|mov|avi|webm|m4v)$", file_name, re.I
+        ):
+            file_name = file_name or f"movie_{index}.mp4"
+            if not re.search(r"\.(mp4|mkv|mov|avi|webm|m4v)$", file_name, re.I):
+                file_name += ".mp4"
+        delivery_items.append({
+            "item_id": index,
+            "file_id": file_id,
+            "title": title,
+            "file_name": file_name,
+            "group_key": f"manual_review:{row.get('task_id')}"
+        })
+
+    logging.info(
+        "AI MANUAL REVIEW DELIVERY FALLBACK order=%s task=%s files=%s",
+        order_id, row.get("task_id"), len(delivery_items)
+    )
+    return delivery_items
+
+
+# =============================================================
+# AI ORDER — SMART COMPANY DETECTION
+# REUSES EXISTING AI COMPANY DETECTOR
+# =============================================================
+
+def ai_order_smart_detect_company(admin_title):
+
+    title = str(admin_title or "")
+
+    try:
+
+        detector = globals().get(
+            "group_clip_detect_company"
+        )
+
+        if callable(detector):
+
+            detected = detector(title)
+
+            if detected:
+                return str(detected).strip()
+
+    except Exception:
+
+        logging.exception(
+            "AI ORDER COMPANY DETECTOR FAILED"
+        )
+
+    priority = globals().get(
+        "AI_MOVIE_COMPANY_PRIORITY",
+        (
+            "Algaita",
+            "Sultan",
+            "Mega",
+            "Fikira",
+            "Gwani",
+            "Ysf zamani",
+            "C man",
+            "D love",
+            "Alhussain",
+            "Badawa",
+            "Pk studio"
+        )
+    )
+
+    try:
+
+        normalize = globals().get(
+            "group_clip_normalize_words"
+        )
+
+        if callable(normalize):
+
+            normalized_title = normalize(title)
+
+        else:
+
+            normalized_title = re.sub(
+                r"[^a-z0-9]+",
+                " ",
+                title.casefold()
+            ).strip()
+
+        parenthetical = re.findall(
+            r"\(([^()]*)\)",
+            title
+        )
+
+        for section in parenthetical:
+
+            if callable(normalize):
+
+                normalized_section = normalize(section)
+
+            else:
+
+                normalized_section = re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    section.casefold()
+                ).strip()
+
+            for company in priority:
+
+                if callable(normalize):
+
+                    token = normalize(company)
+
+                else:
+
+                    token = re.sub(
+                        r"[^a-z0-9]+",
+                        " ",
+                        str(company).casefold()
+                    ).strip()
+
+                if token and token in normalized_section:
+                    return str(company)
+
+        for company in priority:
+
+            if callable(normalize):
+
+                token = normalize(company)
+
+            else:
+
+                token = re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    str(company).casefold()
+                ).strip()
+
+            if token and re.search(
+                r"(?<!\w)" + re.escape(token) + r"(?!\w)",
+                normalized_title
+            ):
+
+                return str(company)
+
+    except Exception:
+
+        logging.exception(
+            "AI ORDER COMPANY FALLBACK FAILED"
+        )
+
+    return None
+
+
+# =============================================================
+# AI ORDER — SMART EPISODE NUMBER
+# SUPPORTS S01E02, EPISODE 02, EP 02
+# =============================================================
+
+def ai_order_get_episode_number(file_name):
+
+    name = str(file_name or "")
+
+    patterns = (
+        r"(?i)\bS\d{1,2}\s*E(\d{1,3})\b",
+        r"(?i)\bEPISODE[\s._-]*(\d{1,3})\b",
+        r"(?i)\bEP[\s._-]*(\d{1,3})\b",
+        r"(?i)\bE(\d{1,3})\b"
+    )
+
+    for pattern in patterns:
+
+        match = re.search(pattern, name)
+
+        if match:
+            return int(match.group(1))
+
+    numbers = re.findall(
+        r"(?<!\d)(\d{1,3})(?!\d)",
+        name
+    )
+
+    for number in numbers:
+
+        value = int(number)
+
+        if not (1900 <= value <= 2100):
+            return value
+
+    return 999999
+
+
+# =============================================================
+# AI ORDER — SORT EPISODES 1, 2, 3, 4, 5...
+# USE file_name FIRST
+# =============================================================
+
+def ai_order_sort_delivery_items(items):
+
+    processed_items = []
+
+    for item in items:
+
+        file_name = (
+            item.get("file_name") or ""
+        )
+
+        episode_number = ai_order_get_episode_number(
+            file_name
+        )
+
+        processed_items.append(
+            (episode_number, item)
+        )
+
+    processed_items.sort(
+        key=lambda x: (
+            x[0],
+            int(x[1].get("item_id") or 0)
+        )
+    )
+
+    sorted_items = [
+        x[1]
+        for x in processed_items
+    ]
+
+    return sorted_items
+
+
+# =============================================================
+# AI ORDER — MULTI-FILE DELIVERY NAME HELPERS
+# =============================================================
+def ai_order_original_filename_meta(file_name):
+    raw = re.sub(r"\.[A-Za-z0-9]{2,8}$", "", str(file_name or ""))
+    working = re.sub(r"(?<!\d)(?:\+?\d[\d\s().-]{8,}\d)(?!\d)", " ", raw)
+    working = re.sub(r"@\w+", " ", working)
+    episodes = [int(x) for x in re.findall(r"(?<!\d)(\d{1,3})(?!\d)", working)
+                if not 1900 <= int(x) <= 2100]
+    for company in sorted(AI_MOVIE_COMPANY_PRIORITY, key=len, reverse=True):
+        working = re.sub(r"(?<![A-Za-z0-9])" + re.escape(company) + r"(?![A-Za-z0-9])", " ", working, flags=re.I)
+    working = re.sub(r"\b(?:MASTER|EP|EPISODE|PART|HD|FHD|FULL|WEBRIP|WEB|720P|1080P|1440P|2160P|4K|UPLOADED|FROM|TELEGRAM)\b", " ", working, flags=re.I)
+    working = re.sub(r"(?<!\d)\d{1,3}(?!\d)", " ", working)
+    working = re.sub(r"\s+", " ", working).strip(" -_.,")
+    return {"raw": raw, "core": working, "episodes": episodes}
+
+
+def ai_order_multi_file_caption(item, item_index, total_items, order_title):
+    """Use each original filename for multi-file deliveries; preserve episode order."""
+    admin_title = str(item.get("title") or order_title or "MOVIE")
+    meta = ai_order_original_filename_meta(item.get("file_name") or "")
+    core = meta.get("core") or group_clip_strip_company_from_title(admin_title)[0] or admin_title
+    admin_episodes = [int(x) for x in re.findall(r"(?<!\d)(\d{1,3})(?!\d)", admin_title)
+                      if not 1900 <= int(x) <= 2100]
+    episode = meta["episodes"][0] if meta.get("episodes") else None
+    if episode is None and len(admin_episodes) == total_items and 0 <= item_index < len(admin_episodes):
+        episode = admin_episodes[item_index]
+    company = group_clip_detect_company(admin_title) or group_clip_detect_company(order_title)
+    parts = [core]
+    if episode is not None and not re.search(r"(?<!\d)" + str(episode) + r"(?!\d)", core):
+        parts.append(str(episode))
+    if company:
+        parts.append(company)
+    final_title = re.sub(r"\s+", " ", " ".join(parts)).strip().upper()
+    suffix = "MASTER" if "SULTAN" in str(company or "").upper() else "DUBSTUDIO"
+    return f"{final_title} {suffix}\nUploader From @Algaitabot Telegram"
+
+
+# =============================================================
+# AI ORDER — SMART DELIVERY CAPTION
+# REUSES EXISTING DELIVER CAPTION BUILDER
+# =============================================================
+
+def ai_order_build_caption(
+    item,
+    item_index,
+    total_items,
+    order_title
+):
+
+    admin_title = (
+        item.get("title")
+        or order_title
+        or "MOVIE"
+    )
+
+    original_file_name = (
+        item.get("file_name")
+        or ""
+    )
+
+    try:
+
+        admin_title = smart_clean_spaces(
+            str(admin_title)
+        )
+
+        company = ai_order_smart_detect_company(
+            admin_title
+        )
+
+        if company:
+
+            normalize = globals().get(
+                "group_clip_normalize_words"
+            )
+
+            if callable(normalize):
+
+                normalized_title = normalize(admin_title)
+                normalized_company = normalize(company)
+
+            else:
+
+                normalized_title = re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    admin_title.casefold()
+                ).strip()
+
+                normalized_company = re.sub(
+                    r"[^a-z0-9]+",
+                    " ",
+                    company.casefold()
+                ).strip()
+
+            if normalized_company not in normalized_title:
+
+                admin_title = (
+                    f"{admin_title} ({company})"
+                )
+
+        caption = smart_build_delivery_caption(
+            admin_title=admin_title,
+            original_file_name=original_file_name,
+            item_index=item_index,
+            total_items=total_items
+        )
+
+        if caption:
+
+            first_line, separator, remaining = (
+                caption.partition("\n")
+            )
+
+            caption = (
+                first_line.upper()
+                + (
+                    separator + remaining
+                    if separator else ""
+                )
+            )
+
+        return caption
+
+    except Exception:
+
+        logging.exception(
+            "AI SMART CAPTION FAILED item=%s",
+            item.get("item_id")
+        )
+
+        fallback = smart_clean_spaces(
+            admin_title
+        ).upper()
+
+        return (
+            f"{fallback} MASTER\n"
+            "Uploader From @Algaitabot Telegram"
+        )
+
+
+#Asister webhook End
+
+
+
+# ============================================================
+
+# ============================================================
+# 23. AI MOVIE CHECKER — MANUAL REVIEW (INDEPENDENT FROM CHANGE MOVIE)
+# ============================================================
+
+def group_clip_ai_review_keyboard(task_id, confirm=False):
+    keyboard = types.InlineKeyboardMarkup()
+    if confirm:
+        keyboard.row(
+            types.InlineKeyboardButton("Eh ✅", callback_data=f"aireview_confirm:{task_id}"),
+            types.InlineKeyboardButton("Soke ❌", callback_data=f"aireview_cancel:{task_id}")
+        )
+    return keyboard
+
+
+def group_clip_ai_review_release(task_id, operator_id):
+    with _AI_REVIEW_LOCK:
+        if _AI_REVIEW_TASK_LOCKS.get(str(task_id)) == int(operator_id):
+            _AI_REVIEW_TASK_LOCKS.pop(str(task_id), None)
+        session = _AI_REVIEW_SESSIONS.get(int(operator_id))
+        if session and str(session.get("task_id")) == str(task_id):
+            _AI_REVIEW_SESSIONS.pop(int(operator_id), None)
+
+
+def group_clip_ai_review_get_task(task_id, checker_message):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT task_id, user_id, payload
+            FROM tasks
+            WHERE task_id=%s
+            LIMIT 1
+        """, (str(task_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    if not row:
+        return None, None
+
+    payload = group_clip_json_dict(row.get("payload"))
+    if not payload.get("movie_not_found"):
+        return None, None
+
+    if int(payload.get("checker_chat_id") or 0) != int(MOVIE_CHECKER):
+        return None, None
+
+    if int(payload.get("checker_message_id") or 0) != int(checker_message.message_id):
+        return None, None
+
+    if payload.get("manual_review_done") or payload.get("movie_order_created"):
+        return None, None
+
+    return row, payload
+
+
+def group_clip_ai_review_update_task(task_id, values):
+    conn = None
+    cur = None
+    try:
+        db_retry = globals().get("group_clip_get_db_conn_retry")
+        conn = db_retry("private photo task") if callable(db_retry) else get_all_chat_db_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps(values), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def group_clip_ai_review_find_items_by_title(movie_title):
+    """Resolve operator title through movies_name aliases/year, then rank every linked items group."""
+    raw = str(movie_title or '').strip()
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", raw)
+    if not year_match:
+        return None, "not_found"
+    year = int(year_match.group(1))
+    clean_title, _company = group_clip_strip_company_from_title(raw)
+    clean_title = re.sub(r"\b" + str(year) + r"\b", " ", clean_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    groups = group_clip_find_movie_group_keys(clean_title, year)
+    if not groups:
+        return None, "not_found"
+    keys = list(dict.fromkeys(str(x['group_key']) for x in groups if x.get('group_key')))
+    rows = group_clip_fetch_items_for_group_keys(keys)
+    selected, reason = group_clip_select_movie_group(groups, rows)
+    if not selected:
+        return None, "no_files" if reason == "no_files" else "ambiguous"
+    usable = [x for x in selected['items'] if x.get('file_id')]
+    if not usable:
+        return None, "no_files"
+    price = int(usable[0].get('price') or 0)
+    if price <= 0:
+        return None, "invalid_price"
+    return {"group_key": selected['group_key'], "items": usable, "price": price,
+            "company": selected.get('company')}, "matched"
+
+
+def group_clip_find_items_by_title_and_company(movie_title, company):
+    """
+    Require BOTH the AI movie title and the dubbing company to appear in items.title.
+    Company may appear in parentheses, at the end, or elsewhere in the title.
+    More than one matching group_key is ambiguous and must go to Movie Checker.
+    """
+    title_key = group_clip_title_match_key(movie_title)
+    company_key = group_clip_normalize_words(company)
+    # AI may return the full spelling while items stores the established short form.
+    company_aliases = {
+        "yusuf zamani": "ysf zamani",
+        "yusuf zaman": "ysf zamani"
+    }
+    company_key = company_aliases.get(company_key, company_key)
+    if not title_key or not company_key:
+        return None, "not_found"
+
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Broad SQL candidate retrieval; exact normalized checks happen in Python.
+        cur.execute("""
+            SELECT id,title,price,file_id,group_key
+            FROM items
+            WHERE title ILIKE %s
+            ORDER BY id ASC
+            LIMIT 500
+        """, (f"%{str(movie_title).strip()}%",))
+        candidates = cur.fetchall() or []
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    matched = []
+    for item in candidates:
+        item_title = str(item.get("title") or "")
+        item_key = group_clip_title_match_key(item_title)
+        item_words = group_clip_normalize_words(item_title)
+        title_ok = bool(item_key and (
+            item_key == title_key
+            or title_key in item_key
+            or set(title_key.split()).issubset(set(item_key.split()))
+        ))
+        company_ok = bool(
+            company_key
+            and (" " + company_key + " ") in (" " + item_words + " ")
+        )
+        if title_ok and company_ok and item.get("group_key"):
+            matched.append(item)
+
+    group_keys = {str(item["group_key"]) for item in matched}
+    if not matched or not group_keys:
+        return None, "not_found"
+    if len(group_keys) > 1:
+        return None, "ambiguous"
+
+    selected_key = next(iter(group_keys))
+    selected_items = group_clip_fetch_items_for_group_keys([selected_key])
+    selected_items = sorted(
+        [item for item in selected_items if item.get("file_id")],
+        key=lambda item: int(item["id"])
+    )
+    if not selected_items:
+        return None, "no_files"
+    price = int(selected_items[0].get("price") or 0)
+    if price <= 0:
+        return None, "invalid_price"
+    return {
+        "group_key": selected_key,
+        "items": selected_items,
+        "price": price
+    }, "matched"
+
+
+def group_clip_ai_review_create_order(
+    task_id, payload, movie_title, amount, source,
+    selected_items=None, uploaded_files=None
+):
+    """Create one order; manual uploads live only in bot_order_items, never in items."""
+    task_id = str(task_id)
+    user_id = int(payload["user_id"])
+    amount = int(amount)
+    if amount <= 0:
+        raise ValueError("Farashin fim bai dace ba.")
+
+    if source == "items_title":
+        selected_items = sorted(list(selected_items or []), key=lambda x: int(x['id']))
+        if not selected_items:
+            raise ValueError("Ba a samu files a items ba.")
+        group_key = str(selected_items[0].get('group_key') or '')
+        if not group_key:
+            raise ValueError("group_key na fim bai samu ba.")
+        order_id, saved_amount, _ = group_clip_create_ai_order(
+            task_id, user_id,
+            {"group_key": group_key, "items": selected_items},
+            str(movie_title).strip(), 0
+        )
+    elif source == "operator_files":
+        uploaded_files = [x for x in (uploaded_files or []) if x.get('file_id')]
+        if not uploaded_files:
+            raise ValueError("Ba a samu video/file daga operator ba.")
+        group_key = "MC-" + uuid.uuid4().hex.upper()
+        order_id = str(uuid.uuid4())
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            # Additive compatibility migration. Existing item-linked rows remain valid;
+            # NULL item_id rows represent checker uploads that do not exist in items.
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS group_key TEXT")
+            cur.execute("ALTER TABLE bot_order_items ADD COLUMN IF NOT EXISTS file_name TEXT")
+            cur.execute("ALTER TABLE bot_order_items ALTER COLUMN item_id DROP NOT NULL")
+            cur.execute("SELECT user_id FROM tasks WHERE task_id=%s FOR UPDATE", (task_id,))
+            task_row = cur.fetchone()
+            if not task_row or int(task_row[0] or 0) != user_id:
+                raise ValueError("Task din ba na wannan user ba ne.")
+            cur.execute("""INSERT INTO bot_order
+                (id,user_id,movie_id,item_id,amount,paid,pay_ref,type,task_id,group_key,
+                 selected_movie_title,selected_movie_year,checker_chat_id,checker_message_id)
+                VALUES (%s,%s,NULL,NULL,%s,0,NULL,'AI order',%s,%s,%s,0,%s,%s)""",
+                (order_id,user_id,amount,task_id,group_key,str(movie_title).strip(),
+                 int(MOVIE_CHECKER),int(payload['checker_message_id'])))
+            for uploaded in uploaded_files:
+                cur.execute("""INSERT INTO bot_order_items
+                    (order_id,item_id,file_id,price,file_name,group_key)
+                    VALUES (%s,NULL,%s,%s,%s,%s)""",
+                    (order_id,str(uploaded['file_id']),amount,
+                     str(uploaded.get('file_name') or 'movie_file'),group_key))
+            conn.commit()
+            saved_amount = amount
+        except Exception:
+            conn.rollback()
+            logging.exception("MOVIE CHECKER ORDER FILE SAVE FAILED task=%s", task_id)
+            raise
+        finally:
+            if cur: cur.close()
+            conn.close()
+    else:
+        raise ValueError("Manual review source bai dace ba.")
+
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""UPDATE bot_order SET checker_chat_id=%s,checker_message_id=%s,
+            selected_movie_title=%s,selected_movie_year=0,group_key=%s WHERE id=%s""",
+            (int(MOVIE_CHECKER),int(payload['checker_message_id']),str(movie_title).strip(),group_key,str(order_id)))
+        cur.execute("""UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+            updated_at=NOW() WHERE task_id=%s""",
+            (json.dumps({"manual_review_done":True,"manual_review_source":source,
+                         "manual_review_title":str(movie_title).strip(),"manual_review_price":amount,
+                         "manual_review_files":uploaded_files or [],"selected_movie_title":str(movie_title).strip(),
+                         "selected_group_key":group_key,"bot_order_id":str(order_id)}),task_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur: cur.close()
+        conn.close()
+    return str(order_id), int(saved_amount), group_key
+
+
+def group_clip_ai_review_finish_order(operator_id, session, movie_title, amount,
+                                      source, selected_items=None, uploaded_files=None):
+    task_id = str(session["task_id"])
+    payload = dict(session["payload"])
+    user_id = int(payload["user_id"])
+
+    order_id, amount, group_key = group_clip_ai_review_create_order(
+        task_id=task_id,
+        payload=payload,
+        movie_title=movie_title,
+        amount=amount,
+        source=source,
+        selected_items=selected_items,
+        uploaded_files=uploaded_files
+    )
+
+    payment_url = group_clip_create_payment_link(
+        user_id, order_id, amount, str(movie_title)
+    )
+
+    payment_items = selected_items or [
+        {"title": str(movie_title), "file_id": item.get("file_id"),
+         "file_name": item.get("file_name") or ""}
+        for item in (uploaded_files or [])
+    ]
+
+    # Send the replacement clip with Pay buttons before deleting the user's
+    # original video and the old "we are checking" acknowledgement.
+    payment_message = group_clip_send_payment_to_user(
+        user_id=user_id,
+        order_id=order_id,
+        amount=amount,
+        movie_title=movie_title,
+        movie_year=0,
+        payment_url=payment_url,
+        payload=payload,
+        selected_items=payment_items
+    )
+
+    group_clip_ai_review_update_task(task_id, {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": order_id,
+        "order_message_chat_id": int(user_id),
+        "order_message_id": int(payment_message.message_id),
+        "manual_review_payment_sent": True
+    })
+
+    group_clip_delete_user_submission(payload)
+
+    try:
+        bot.edit_message_caption(
+            chat_id=int(MOVIE_CHECKER),
+            message_id=int(payload["checker_message_id"]),
+            caption=(
+                "<b>🎬 AI MOVIE ORDER — PENDING PAYMENT</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>User ID:</b> <code>{user_id}</code>\n"
+                f"<b>Movie:</b> {group_clip_safe(movie_title)}\n"
+                f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+                f"<b>Amount:</b> ₦{int(amount):,}\n"
+                "<b>Status:</b> ⏳ PENDING PAYMENT"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("AI MANUAL REVIEW CHECKER MESSAGE UPDATE FAILED task=%s", task_id)
+        # Even if editing the caption fails, always try to remove the old
+        # Akwai/Babu buttons so nobody can start the same review again.
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=int(MOVIE_CHECKER),
+                message_id=int(payload["checker_message_id"]),
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("AI MANUAL REVIEW BUTTON REMOVAL FAILED task=%s", task_id)
+
+    group_clip_ai_review_release(task_id, operator_id)
+    bot.send_message(
+        MOVIE_CHECKER,
+        "✅ An kirkiri order kuma an aika Pay Now ga user.\n"
+        f"🎬 {movie_title}\n💰 ₦{int(amount):,}\n"
+        f"🆔 {order_id}"
+    )
+    logging.info(
+        "AI MANUAL REVIEW ORDER SENT task=%s order=%s source=%s",
+        task_id, order_id, source
+    )
+
+
+def group_clip_ai_review_start_callback(call, decision):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "Wannan button din na MOVIE_CHECKER ne kawai.", show_alert=True)
+        return
+    if not call.from_user or call.from_user.is_bot:
+        bot.answer_callback_query(call.id, "Ba a gane mai aikin ba.", show_alert=True)
+        return
+
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    row, payload = group_clip_ai_review_get_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan review din ya riga ya kare ko ba daidai ba ne.", show_alert=True)
+        return
+
+    with _AI_REVIEW_LOCK:
+        current_owner = _AI_REVIEW_TASK_LOCKS.get(task_id)
+        if current_owner is not None:
+            bot.answer_callback_query(call.id, "Wani ya riga ya fara aikin wannan bidiyon.", show_alert=True)
+            return
+        if operator_id in _AI_REVIEW_SESSIONS:
+            bot.answer_callback_query(call.id, "Kana da wani AI Movie Review da kake yi. Ka gama ko ka soke tukuna.", show_alert=True)
+            return
+        _AI_REVIEW_TASK_LOCKS[task_id] = operator_id
+
+        if decision == "yes":
+            _AI_REVIEW_SESSIONS[operator_id] = {
+                "task_id": task_id,
+                "user_id": int(row["user_id"]),
+                "payload": payload,
+                "stage": "awaiting_input",
+                "files": []
+            }
+
+    if decision == "no":
+        try:
+            sent = group_clip_send_not_found_to_user(payload)
+            group_clip_ai_review_update_task(task_id, {
+                "manual_review_done": True,
+                "manual_review_outcome": "not_available",
+                "manual_review_user_message_id": int(sent.message_id)
+            })
+            try:
+                bot.edit_message_caption(
+                    chat_id=int(MOVIE_CHECKER),
+                    message_id=int(call.message.message_id),
+                    caption=(
+                        "<b>🔎 AI MOVIE — ADMIN REVIEW</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<b>User ID:</b> <code>{int(row['user_id'])}</code>\n"
+                        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+                        "<b>Status:</b> ❌ NOT AVAILABLE"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=None
+                )
+            except Exception:
+                logging.exception("AI REVIEW NOT-AVAILABLE CHECKER UPDATE FAILED")
+                # Fallback: remove the decision buttons even if caption edit fails.
+                try:
+                    bot.edit_message_reply_markup(
+                        chat_id=int(MOVIE_CHECKER),
+                        message_id=int(call.message.message_id),
+                        reply_markup=None
+                    )
+                except Exception:
+                    logging.exception("AI REVIEW NOT-AVAILABLE BUTTON REMOVAL FAILED")
+            bot.answer_callback_query(call.id, "An aika sakon rashin samuwar fim ga user.")
+        except Exception:
+            logging.exception("AI REVIEW NOT-AVAILABLE RESPONSE FAILED task=%s", task_id)
+            group_clip_ai_review_release(task_id, operator_id)
+            bot.answer_callback_query(call.id, "An kasa aika bidiyon ga user. Ka sake gwadawa.", show_alert=True)
+            return
+
+        group_clip_ai_review_release(task_id, operator_id)
+        return
+
+    bot.answer_callback_query(call.id, "An bude maka aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "🎬 <b>AI MOVIE REVIEW SESSION</b>\n\n"
+        "Ka turo daya daga cikin wadannan:\n"
+        "1. Sunan fim kawai, idan yana cikin items.\n"
+        "2. Video/File idan ba ka same shi a items ba.\n\n"
+        "Idan sunan ya rikice ko bai samu ba, zan bukaci ka turo Video/File.\n"
+        f"🆔 Task: <code>{group_clip_safe(task_id)}</code>\n"
+        f"👤 Mai aiki: {group_clip_safe(group_clip_user_name(call.from_user))}",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_yes:"))
+)
+def group_clip_ai_review_yes_callback(call):
+    try:
+        group_clip_ai_review_start_callback(call, "yes")
+    except Exception:
+        logging.exception("AI REVIEW YES CALLBACK FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala wajen bude aikin.", show_alert=True)
+        except Exception:
+            pass
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_no:"))
+)
+def group_clip_ai_review_no_callback(call):
+    try:
+        group_clip_ai_review_start_callback(call, "no")
+    except Exception:
+        logging.exception("AI REVIEW NO CALLBACK FAILED")
+        try:
+            bot.answer_callback_query(call.id, "An samu matsala wajen aiwatar da bukatar.", show_alert=True)
+        except Exception:
+            pass
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda message: bool(
+        message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _AI_REVIEW_SESSIONS
+    )
+)
+def group_clip_ai_review_receive_file(message):
+    operator_id = int(message.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session or session.get("stage") not in ("awaiting_input", "collecting_files"):
+            return
+
+        if message.video:
+            file_id = message.video.file_id
+            file_name = getattr(message.video, "file_name", None) or "movie_video.mp4"
+            file_type = "video"
+        elif message.document:
+            file_id = message.document.file_id
+            file_name = message.document.file_name or "movie_file"
+            mime_type = (message.document.mime_type or "").lower()
+            file_type = "video" if mime_type.startswith("video/") else "document"
+        else:
+            return
+
+        session["files"].append({
+            "file_id": str(file_id),
+            "file_name": str(file_name),
+            "file_type": file_type,
+            "checker_message_id": int(message.message_id)
+        })
+        session["stage"] = "collecting_files"
+        task_id = str(session["task_id"])
+        file_count = len(session["files"])
+
+    bot.send_message(
+        MOVIE_CHECKER,
+        f"📥 An karɓi file na {file_count}.\n"
+        "Za ka iya ci gaba da turo sauran files.\n\n"
+        "Idan ka gama, danna <b>Eh</b>. Idan ka fasa, danna <b>Soke</b>.",
+        parse_mode="HTML",
+        reply_markup=group_clip_ai_review_keyboard(task_id, confirm=True)
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_confirm:"))
+)
+def group_clip_ai_review_confirm_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if (
+            not session
+            or str(session.get("task_id")) != task_id
+            or _AI_REVIEW_TASK_LOCKS.get(task_id) != operator_id
+            or not session.get("files")
+            or session.get("stage") != "collecting_files"
+        ):
+            bot.answer_callback_query(call.id, "Wannan session ba naka ba ne ko ba ka turo file ba.", show_alert=True)
+            return
+        session["stage"] = "awaiting_title_price"
+
+    bot.answer_callback_query(call.id, "An tabbatar da files din.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "📝 Yanzu ka turo sunan fim da farashi a layi biyu:\n\n"
+        "<code>GARIN MATSAFA SULTAN\n200</code>\n\n"
+        "Layin farko = Title\nLayin biyu = Price",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data and call.data.startswith("aireview_cancel:"))
+)
+def group_clip_ai_review_cancel_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1].strip()
+    operator_id = int(call.from_user.id)
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if (
+            not session
+            or str(session.get("task_id")) != task_id
+            or _AI_REVIEW_TASK_LOCKS.get(task_id) != operator_id
+        ):
+            bot.answer_callback_query(call.id, "Wannan session ba naka ba ne.", show_alert=True)
+            return
+    group_clip_ai_review_release(task_id, operator_id)
+    bot.answer_callback_query(call.id, "An soke aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "❌ An soke wannan AI Movie Review.\n"
+        "Ba a kirkiri order ko payment ba. Yanzu wani zai iya danna button din daga farko."
+    )
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda message: bool(
+        message and message.chat
+        and int(message.chat.id) == int(MOVIE_CHECKER)
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) in _AI_REVIEW_SESSIONS
+    )
+)
+def group_clip_ai_review_receive_text(message):
+    operator_id = int(message.from_user.id)
+    text_value = (message.text or "").strip()
+
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session:
+            return
+        stage = session.get("stage")
+        active_task_id = str(session.get("task_id"))
+
+    if text_value.casefold() in ("soke", "cancel", "/cancel"):
+        group_clip_ai_review_release(active_task_id, operator_id)
+        bot.reply_to(
+            message,
+            "❌ An soke aikin. Ba a kirkiri order ko payment ba; wani zai iya danna button din."
+        )
+        return
+
+    with _AI_REVIEW_LOCK:
+        session = _AI_REVIEW_SESSIONS.get(operator_id)
+        if not session:
+            return
+        stage = session.get("stage")
+        task_id = str(session.get("task_id"))
+        session_copy = dict(session)
+        session_copy["payload"] = dict(session.get("payload") or {})
+        session_copy["files"] = list(session.get("files") or [])
+
+    if stage == "awaiting_input":
+        selected, reason = group_clip_ai_review_find_items_by_title(text_value)
+        if reason == "matched":
+            try:
+                group_clip_ai_review_finish_order(
+                    operator_id=operator_id,
+                    session=session_copy,
+                    movie_title=selected["items"][0].get("title") or text_value,
+                    amount=selected["price"],
+                    source="items_title",
+                    selected_items=selected["items"]
+                )
+            except Exception:
+                logging.exception("AI REVIEW ITEMS-TITLE ORDER FAILED task=%s", task_id)
+                bot.reply_to(
+                    message,
+                    "❌ An samu matsala wajen kirkirar order ko payment. "
+                    "Ba a goge tsohon bidiyon user ba. Ka sake tura sunan fim ko ka turo file."
+                )
+            return
+
+        if reason == "ambiguous":
+            reply = (
+                "⚠️ Wannan sunan yana da fina-finai fiye da daya a items.\n"
+                "Ba zan zabi daya da kaina ba. Ka turo Video/File din fim din."
+            )
+        elif reason == "no_files":
+            reply = (
+                "Ba a samu file mai aiki a wannan sunan cikin items ba.\n"
+                "Ka turo Video/File din fim din."
+            )
+        elif reason == "invalid_price":
+            reply = (
+                "Farashin fim din da ke items bai dace ba.\n"
+                "Ka turo Video/File din fim din."
+            )
+        else:
+            reply = (
+                "Ban samu wannan title din a items ba.\n"
+                "Ka turo Video/File din fim din domin mu ci gaba."
+            )
+        bot.reply_to(message, reply)
+        return
+
+    if stage == "awaiting_title_price":
+        parts = [part.strip() for part in text_value.splitlines() if part.strip()]
+        if len(parts) != 2:
+            bot.reply_to(
+                message,
+                "❌ Tsarin bai dace ba. Ka turo title a layin farko, price a layin biyu.\n\n"
+                "<code>GARIN MATSAFA SULTAN\n200</code>",
+                parse_mode="HTML"
+            )
+            return
+
+        movie_title = parts[0]
+        price_text = re.sub(r"[₦,\s]", "", parts[1])
+        if not movie_title or not price_text.isdigit() or int(price_text) <= 0:
+            bot.reply_to(
+                message,
+                "❌ Title ko price bai dace ba. Ka sake turo shi a layi biyu."
+            )
+            return
+
+        try:
+            group_clip_ai_review_finish_order(
+                operator_id=operator_id,
+                session=session_copy,
+                movie_title=movie_title,
+                amount=int(price_text),
+                source="operator_files",
+                uploaded_files=session_copy["files"]
+            )
+        except Exception:
+            logging.exception("AI REVIEW UPLOADED-FILES ORDER FAILED task=%s", task_id)
+            bot.reply_to(
+                message,
+                "❌ An samu matsala wajen kirkirar order ko payment. "
+                "Ba a goge tsohon bidiyon user ba. Ka sake turo title da price a layi biyu."
+            )
+        return
+
+
+# ============================================================
+# END BOT1BLOCKS.PY
+# ============================================================
+
+
+
+# ============================================================
+# ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
+# Paste this complete file BELOW AllFilmsyste_modified.py content
+# It reuses the existing bot, database, order, payment and items helpers.
+# ============================================================
+
+import json
+import time
+import logging
+import threading
+from datetime import datetime, timezone
+from telebot import types
+from psycopg2.extras import RealDictCursor
+
+# Disabled by default. Set to 30 * 60 when the photo-to-Clip timeout
+# workflow is intentionally enabled in a future release.
+PHOTO_CHECK_TIMEOUT_SECONDS = 0
+PHOTO_CHECK_POLL_SECONDS = 60
+
+_PHOTO_CONFIRMATIONS = {}
+_PHOTO_CONFIRM_LOCK = threading.RLock()
+_PHOTO_ADMIN_SESSIONS = {}
+_PHOTO_TASK_LOCKS = {}
+_PHOTO_LOCK = threading.RLock()
+_PHOTO_TIMEOUT_THREAD_STARTED = False
+
+
+def photo_system_user_name(user):
+    return group_clip_user_name(user)
+
+
+def photo_system_caption(payload, status="AWAITING ADMIN CHECK"):
+    full_name = " ".join(
+        x for x in (
+            str(payload.get("first_name") or "").strip(),
+            str(payload.get("last_name") or "").strip()
+        ) if x
+    ) or "Unknown"
+    username = "@" + str(payload.get("username")) if payload.get("username") else "Babu username"
+    return (
+        "<b>🖼️ PHOTO MOVIE IDENTIFICATION</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>User:</b> {group_clip_safe(full_name)}\n"
+        f"<b>Username:</b> {group_clip_safe(username)}\n"
+        f"<b>User ID:</b> <code>{int(payload.get('user_id') or 0)}</code>\n"
+        f"<b>Task ID:</b> <code>{group_clip_safe(payload.get('task_id') or '')}</code>\n"
+        f"<b>Status:</b> ⏳ {group_clip_safe(status)}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>Admin: zaɓi matakin da ya dace.</i>"
+    )
+
+
+def photo_system_admin_keyboard(task_id):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("Film 🎬", callback_data=f"photo_film:{task_id}"),
+        types.InlineKeyboardButton("Babu❌", callback_data=f"photo_none:{task_id}")
+    )
+    kb.add(
+        types.InlineKeyboardButton("Bai fito ba", callback_data=f"photo_unreleased:{task_id}"),
+        types.InlineKeyboardButton("Leave🙂", callback_data=f"photo_leave:{task_id}")
+    )
+    kb.add(
+        types.InlineKeyboardButton(
+            "No Imfor", callback_data=f"photo_noimfor:{task_id}", style="danger"
+        )
+    )
+    return kb
+
+
+def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title=None,
+                                           movie_year=None, company=None):
+    """Send one customer photo to Movie Checker; database claim prevents repeat sends."""
+    task_id = str(task_id)
+
+    # Reserve this task atomically BEFORE Telegram send. Multiple poller calls
+    # or bot workers cannot all pass this database condition.
+    claim_conn = get_all_chat_db_conn()
+    claim_cur = None
+    try:
+        claim_cur = claim_conn.cursor()
+        claim_cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND COALESCE(payload->>'photo_ai_review_sending','false') <> 'true'
+              AND COALESCE(payload->>'photo_ai_review_sent','false') <> 'true'
+              AND COALESCE(payload->>'photo_ai_review_send_failed','false') <> 'true'
+              AND COALESCE(payload->>'bot1_delivered','false') <> 'true'
+              AND COALESCE(payload->>'checker_message_id','') = ''
+            RETURNING task_id
+        """, (
+            json.dumps({
+                "photo_ai_review_sending": True,
+                "bot1_delivered": True
+            }),
+            task_id
+        ))
+        claimed = claim_cur.fetchone()
+        claim_conn.commit()
+    except Exception:
+        claim_conn.rollback()
+        logging.exception("PHOTO AI REVIEW SEND CLAIM FAILED task=%s", task_id)
+        raise
+    finally:
+        if claim_cur:
+            claim_cur.close()
+        claim_conn.close()
+
+    if not claimed:
+        logging.info("PHOTO AI REVIEW DUPLICATE SUPPRESSED task=%s", task_id)
+        return None
+
+    sent = None
+    try:
+        user_id = int(payload["user_id"])
+        photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+        if not photo_id:
+            raise ValueError("Photo task bai da photo_file_id.")
+
+        details = [
+            "<b>🔎 AI PHOTO — ADMIN REVIEW REQUIRED</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"<b>User ID:</b> <code>{user_id}</code>",
+            f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>",
+        ]
+        if movie_title:
+            details.append(f"<b>AI title:</b> {group_clip_safe(movie_title)}")
+        if movie_year:
+            details.append(f"<b>Year:</b> {int(movie_year)}")
+        if company:
+            details.append(f"<b>Company:</b> {group_clip_safe(company)}")
+        details.extend([
+            f"<b>Reason:</b> {group_clip_safe(reason)}",
+            "<b>Status:</b> ⚠️ NEEDS HUMAN REVIEW",
+            "<i>Admin: yi amfani da buttons ɗin da ke ƙasa kamar yadda aka saba.</i>"
+        ])
+
+        # If Telegram rejects this send, release the claim so a later poll can retry.
+        sent = bot.send_photo(
+            chat_id=MOVIE_CHECKER,
+            photo=photo_id,
+            caption="\n".join(details)[:1024],
+            parse_mode="HTML",
+            reply_markup=photo_system_admin_keyboard(task_id)
+        )
+    except Exception as send_error:
+        # Telegram may have accepted the photo even if the client received a
+        # timeout/network error. NEVER release the claim automatically here:
+        # doing so can make the poller send the same checker photo repeatedly.
+        # Keep bot1_delivered=True and permanently suppress automatic retries.
+        try:
+            photo_system_update_task(task_id, {
+                "photo_ai_review_sending": False,
+                "photo_ai_review_sent": False,
+                "photo_ai_review_send_failed": True,
+                "photo_ai_review_send_error": str(send_error)[:1000],
+                "bot1_delivered": True
+            }, status="check")
+        except Exception:
+            logging.exception("PHOTO AI REVIEW FAILED-SEND STATE SAVE FAILED task=%s", task_id)
+        logging.exception("PHOTO AI REVIEW CHECKER SEND FAILED; AUTO-RETRY BLOCKED task=%s", task_id)
+        raise
+
+    # IMPORTANT: Commit the successful checker send BEFORE sending the user's
+    # acknowledgement. If the DM acknowledgement fails, never resend the checker
+    # photo on the next AI poll.
+    photo_system_update_task(task_id, {
+        "bot1_delivered": True,
+        "photo_ai_review_sending": False,
+        "photo_ai_review_sent": True,
+        "checker_chat_id": int(MOVIE_CHECKER),
+        "checker_message_id": int(sent.message_id),
+        "photo_admin_done": False,
+        "photo_admin_touched": False,
+        "photo_forwarded_to_clip": False,
+        "photo_ai_review_required": True,
+        "photo_ai_review_reason": str(reason),
+        "photo_ai_match_type": str(payload.get("image_match_type") or ""),
+        "photo_ai_title": movie_title,
+        "photo_ai_year": movie_year,
+        "photo_ai_company": company
+    }, status="check")
+
+    # The checker post is already marked sent. An acknowledgement failure must
+    # not clear that marker or trigger another checker post.
+    try:
+        # Keep the original customer photo until a reviewer chooses an outcome.
+        # The acknowledgement is text-only; final outcome/order will resend the
+        # stored original photo with its new caption, then delete the old photo.
+        ack = bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
+                "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+            ),
+            parse_mode="HTML"
+        )
+        photo_system_update_task(task_id, {
+            "ack_message_id": int(ack.message_id),
+            "not_found_ack_message_id": int(ack.message_id)
+        })
+    except Exception:
+        logging.exception(
+            "PHOTO AI REVIEW USER ACK FAILED; checker post remains sent task=%s",
+            task_id
+        )
+
+    return sent
+
+
+def photo_system_process_completed_task(task_id, payload, result_json):
+    """Route Bot2 image results to strict catalogue matching or the existing checker."""
+    payload = group_clip_json_dict(payload)
+    result_json = group_clip_json_dict(result_json)
+    user_id = int(payload.get("user_id") or 0)
+    if not user_id:
+        raise ValueError("Photo AI task ba shi da user_id.")
+
+    match_type = str(
+        result_json.get("image_match_type")
+        or result_json.get("match_type")
+        or ""
+    ).strip().casefold()
+    payload["image_match_type"] = match_type
+    result_type = str(result_json.get("result_type") or "").strip().casefold()
+    if match_type == "payment_proof" or result_type == "payment_proof":
+        photo_system_update_task(
+            task_id,
+            {"bot1_delivered": True, "photo_ignored_payment_proof": True},
+            status="completed"
+        )
+        return
+    raw_title = (
+        result_json.get("movie_title")
+        or result_json.get("movie_name")
+        or result_json.get("title")
+        or result_json.get("film_title")
+        or ""
+    )
+    movie_title = str(raw_title).strip()
+    company = str(
+        result_json.get("dubbing_company")
+        or result_json.get("company")
+        or result_json.get("production_company")
+        or group_clip_detect_company(movie_title)
+        or ""
+    ).strip()
+    if company:
+        movie_title, _detected_company = group_clip_strip_company_from_title(movie_title)
+    year_value = (
+        result_json.get("movie_year")
+        or result_json.get("year")
+        or result_json.get("release_year")
+    )
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", str(year_value or ""))
+    if not year_match:
+        year_match = re.search(r"\b(19\d{2}|20\d{2})\b", movie_title)
+    movie_year = int(year_match.group(1)) if year_match else None
+    if year_match:
+        movie_title = re.sub(
+            r"\s*[-(]?\b" + year_match.group(1) + r"\b[)]?\s*$",
+            "",
+            movie_title
+        ).strip()
+
+    # Bot2's explicit unrecognized-image response must never create an order.
+    unrecognized = (
+        not movie_title
+        or movie_title.casefold() in {"ba a gane ba", "not identified", "unknown", "none"}
+        or result_type in {"not_identified", "unrecognized", "unknown"}
+    )
+    if unrecognized:
+        photo_system_send_ai_review_to_checker(
+            task_id, payload, "AI bai gane hoton ba"
+        )
+        return
+
+    if match_type == "localized_company_title" or (company and not movie_year):
+        if not company:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "AI ya dawo da title amma babu tabbataccen company",
+                movie_title=movie_title
+            )
+            return
+        selected, reason = group_clip_find_items_by_title_and_company(
+            movie_title, company
+        )
+        if reason != "matched":
+            photo_system_send_ai_review_to_checker(
+                task_id, payload,
+                "Localized title/company bai bada match guda daya ba: " + reason,
+                movie_title=movie_title, company=company
+            )
+            return
+        movie_year = 0
+
+    elif match_type == "original_movie_title" or movie_year:
+        if not movie_year:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "Asalin sunan fim bai zo da shekara ba",
+                movie_title=movie_title
+            )
+            return
+        movie_groups = group_clip_find_movie_group_keys_latest(
+            movie_title, movie_year
+        )
+        if not movie_groups:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "Ba a samu exact original title/year a movies_name ba",
+                movie_title=movie_title, movie_year=movie_year
+            )
+            return
+        group_keys = [row["group_key"] for row in movie_groups]
+        item_rows = group_clip_fetch_items_for_group_keys(group_keys)
+        selected, reason = group_clip_select_movie_group(movie_groups, item_rows)
+        if not selected:
+            photo_system_send_ai_review_to_checker(
+                task_id, payload, "An samu original title amma babu file mai inganci",
+                movie_title=movie_title, movie_year=movie_year
+            )
+            return
+    else:
+        photo_system_send_ai_review_to_checker(
+            task_id, payload, "AI result bai nuna image_match_type mai inganci ba",
+            movie_title=movie_title, company=company or None, movie_year=movie_year
+        )
+        return
+
+    # A unique, verified match: use the same order/payment engine as video tasks.
+    order_id, amount, selected_items = group_clip_create_ai_order(
+        task_id, user_id, selected, movie_title, int(movie_year or 0)
+    )
+    checker_message = group_clip_send_checker_pending(
+        payload, order_id, movie_title, int(movie_year or 0)
+    )
+    payment_url = group_clip_create_payment_link(
+        user_id, order_id, amount, f"{movie_title} ({int(movie_year or 0)})"
+    )
+    payment_message = group_clip_send_payment_to_user(
+        user_id, order_id, amount, movie_title, int(movie_year or 0),
+        payment_url, payload=payload, selected_items=selected_items
+    )
+    group_clip_delete_user_submission(payload)
+    group_clip_update_payload = {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": str(order_id),
+        "checker_message_id": int(checker_message.message_id),
+        "checker_chat_id": int(MOVIE_CHECKER),
+        "order_message_chat_id": int(user_id),
+        "order_message_id": int(payment_message.message_id),
+        "photo_ai_match_type": match_type,
+        "photo_ai_title": movie_title,
+        "photo_ai_company": company or None,
+        "photo_ai_year": int(movie_year or 0)
+    }
+    photo_system_update_task(task_id, group_clip_update_payload, status="completed")
+    logging.info(
+        "PHOTO AI ORDER CREATED task=%s order=%s match_type=%s group=%s",
+        task_id, order_id, match_type, selected.get("group_key")
+    )
+
+
+def photo_system_create_task(
+    message, photo_file_id, photo_unique_id, waiting_message,
+    source_chat_id=None, source_message_id=None
+):
+    user = message.from_user
+    # Bot2 must fetch the image from the Clip storage channel, just like videos.
+    source_chat_id = int(source_chat_id or message.chat.id)
+    source_message_id = int(source_message_id or message.message_id)
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO customers (
+                user_id, username, first_name, last_name,
+                first_seen_at, last_interaction_at, total_messages, updated_at
+            )
+            VALUES (%s,%s,%s,%s,NOW(),NOW(),1,NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                username=EXCLUDED.username,
+                first_name=EXCLUDED.first_name,
+                last_name=EXCLUDED.last_name,
+                last_interaction_at=NOW(),
+                total_messages=customers.total_messages+1,
+                updated_at=NOW()
+        """, (user.id, user.username, user.first_name, user.last_name))
+
+        payload = {
+            "source": "telegram_private_photo",
+            "source_type": "photo",
+            "telegram_chat_id": source_chat_id,
+            "telegram_message_id": source_message_id,
+            "source_chat_id": source_chat_id,
+            "source_message_id": source_message_id,
+            "photo_file_id": str(photo_file_id),
+            "file_id_bot1": str(photo_file_id),
+            "file_unique_id": str(photo_unique_id or ""),
+            "file_type": "photo",
+            "media_type": "image",
+            "file_size": 0,
+            "caption": message.caption or "",
+            "user_id": int(user.id),
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "user_photo_chat_id": int(message.chat.id),
+            "user_photo_message_id": int(message.message_id),
+            "user_video_chat_id": int(message.chat.id),
+            "user_video_message_id": int(message.message_id),
+            "photo_clip_chat_id": source_chat_id,
+            "photo_clip_message_id": source_message_id,
+            "ack_chat_id": int(message.chat.id),
+            "ack_message_id": int(waiting_message.message_id),
+            "checker_chat_id": int(MOVIE_CHECKER),
+            "photo_check_started_at": datetime.now(timezone.utc).isoformat(),
+            "bot1_delivered": False,
+            "movie_order_created": False
+        }
+
+        cur.execute("""
+            INSERT INTO tasks (user_id, task_type, status, priority, payload)
+            VALUES (%s,'movie_identification','pending',5,%s::jsonb)
+            RETURNING task_id
+        """, (user.id, json.dumps(payload)))
+        task_id = str(cur.fetchone()[0])
+        payload["task_id"] = task_id
+
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb
+            WHERE task_id=%s
+        """, (json.dumps({"task_id": task_id}), task_id))
+
+        cur.execute("""
+            INSERT INTO chat_messages (
+                user_id,task_id,telegram_chat_id,telegram_message_id,
+                direction,sender_type,message_type,content,file_id,file_unique_id,
+                file_name,mime_type,file_size,language_code
+            )
+            VALUES (%s,%s,%s,%s,'incoming','user','photo',%s,%s,%s,NULL,'image/jpeg',0,%s)
+        """, (
+            user.id, task_id, source_chat_id, source_message_id,
+            message.caption or "", str(photo_file_id), str(photo_unique_id or ""),
+            getattr(user, "language_code", None)
+        ))
+        conn.commit()
+        _wake_result_worker = globals().get("group_clip_wake_result_worker")
+        if callable(_wake_result_worker):
+            _wake_result_worker(task_id)
+        return task_id, payload
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO SYSTEM TASK CREATION FAILED")
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def photo_system_update_task(task_id, values, status=None):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        if status is None:
+            cur.execute("""
+                UPDATE tasks
+                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (json.dumps(values), str(task_id)))
+        else:
+            cur.execute("""
+                UPDATE tasks
+                SET status=%s,
+                    payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                    updated_at=NOW()
+                WHERE task_id=%s
+            """, (status, json.dumps(values), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def photo_system_get_open_task(task_id, checker_message):
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT task_id,user_id,status,payload
+            FROM tasks WHERE task_id=%s LIMIT 1
+        """, (str(task_id),))
+        row = cur.fetchone()
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+    if not row or str(row.get("status")) != "check":
+        return None, None
+    payload = group_clip_json_dict(row.get("payload"))
+    if int(payload.get("checker_chat_id") or 0) != int(MOVIE_CHECKER):
+        return None, None
+    if int(payload.get("checker_message_id") or 0) != int(checker_message.message_id):
+        return None, None
+    if payload.get("photo_admin_done") or payload.get("movie_order_created") or payload.get("photo_admin_touched"):
+        return None, None
+
+    return row, payload
+
+
+def photo_system_mark_admin_touched(task_id):
+    """Atomically reserve the photo task for an admin decision before timeout relay."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+              AND status='check'
+              AND COALESCE(payload->>'source','')='telegram_private_photo'
+              AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
+              AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
+        """, (
+            json.dumps({
+                "photo_admin_touched": True,
+                "photo_admin_touched_at": datetime.now(timezone.utc).isoformat()
+            }),
+            str(task_id)
+        ))
+        changed = cur.rowcount == 1
+        conn.commit()
+        return changed
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO SYSTEM ADMIN-TOUCH MARK FAILED task=%s", task_id)
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def photo_system_delete_original(payload):
+    # Call only after the replacement photo/message has been sent successfully.
+    user_id = int(payload.get("user_id") or 0)
+    original_id = payload.get("user_photo_message_id") or payload.get("telegram_message_id")
+    ack_id = payload.get("ack_message_id")
+    if original_id:
+        try:
+            bot.delete_message(user_id, int(original_id))
+        except Exception:
+            logging.exception("PHOTO SYSTEM ORIGINAL PHOTO DELETE FAILED")
+    if ack_id:
+        try:
+            bot.delete_message(int(payload.get("ack_chat_id") or user_id), int(ack_id))
+        except Exception:
+            logging.exception("PHOTO SYSTEM WAITING MESSAGE DELETE FAILED")
+
+
+def photo_system_send_user_photo(payload, caption, reply_markup=None):
+    user_id = int(payload["user_id"])
+    photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+    original_id = int(payload.get("user_photo_message_id") or payload["telegram_message_id"])
+    # Do not reply to the old photo message: it may have been deleted by an
+    # earlier acknowledgement in legacy tasks. The stored file_id is the source.
+    sent = bot.send_photo(
+        chat_id=user_id,
+        photo=photo_id,
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=reply_markup
+    )
+    # Delete the original photo and waiting acknowledgement only after Telegram
+    # confirms the replacement photo was successfully sent.
+    photo_system_delete_original(payload)
+    return sent
+
+
+def photo_system_complete_checker(call, task_id, status_text):
+    try:
+        bot.edit_message_caption(
+            chat_id=MOVIE_CHECKER,
+            message_id=call.message.message_id,
+            caption=(
+                "<b>🖼️ PHOTO MOVIE IDENTIFICATION</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+                f"<b>Status:</b> {group_clip_safe(status_text)}"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("PHOTO SYSTEM CHECKER CAPTION UPDATE FAILED")
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=MOVIE_CHECKER,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("PHOTO SYSTEM CHECKER BUTTON REMOVAL FAILED")
+
+
+@bot.message_handler(
+    content_types=["photo"],
+    func=lambda message: bool(
+        message and message.chat and message.chat.type == "private"
+        and message.from_user and not message.from_user.is_bot
+        and int(message.from_user.id) != int(CLIP_ADMIN_ID)
+        and message.chat.id not in DONT_TALK
+    )
+)
+def photo_system_receive_photo(message):
+    user = message.from_user
+    try:
+        if group_clip_pending_count(user.id) >= 10:
+            group_clip_send_pending_limit_notice(message)
+            return
+    except Exception:
+        logging.exception("PHOTO PENDING LIMIT PRE-CHECK FAILED")
+        bot.reply_to(message, "An samu matsala wajen duba pending orders. Ka sake gwadawa anjima.")
+        return
+    name = photo_system_user_name(user)
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.row(
+        types.InlineKeyboardButton("EH🎬", callback_data=f"photo_yes:{message.message_id}", style="primary"),
+        types.InlineKeyboardButton("Abu daban🔄", callback_data=f"photo_other:{message.message_id}", style="success")
+    )
+    prompt = bot.reply_to(
+        message,
+        f"Malam {name}, naga ka turo hoto kuma ni ba mutum bane sanar dani. "
+        "Shin hoton na wani fim ne da kake son siya?",
+        reply_markup=keyboard
+    )
+    with _PHOTO_CONFIRM_LOCK:
+        _PHOTO_CONFIRMATIONS[(int(user.id), int(message.message_id))] = {
+            "message": message,
+            "prompt_chat_id": int(prompt.chat.id),
+            "prompt_message_id": int(prompt.message_id),
+            "original_message_id": int(message.message_id),
+            "processing": False
+        }
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_yes:")))
+def photo_system_yes_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    entry_key = (user_id, original_id)
+    with _PHOTO_CONFIRM_LOCK:
+        entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+        if entry.get("processing"):
+            bot.answer_callback_query(call.id, "Ana sarrafa wannan hoton yanzu.", show_alert=True)
+            return
+        entry["processing"] = True
+    message = entry["message"]
+    copied = None
+    waiting = None
+    task_saved = False
+    try:
+        # First relay the confirmed private photo into Clip, matching the
+        # established private-video pipeline. Bot2 will download this copy.
+        copied = bot.copy_message(
+            chat_id=int(CLIP_CHANNEL_VIDEO),
+            from_chat_id=int(message.chat.id),
+            message_id=int(message.message_id),
+            caption=clip_build_user_media_caption(
+                message.from_user, message.caption, "PHOTO"
+            ),
+            parse_mode="HTML"
+        )
+        waiting = bot.edit_message_text(
+            "<b>Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
+            "Ka jira minti kadan ina kan aikin🙏🥰</b>",
+            chat_id=entry["prompt_chat_id"],
+            message_id=entry["prompt_message_id"],
+            parse_mode="HTML",
+            reply_markup=None
+        )
+        task_id, payload = photo_system_create_task(
+            message,
+            message.photo[-1].file_id,
+            getattr(message.photo[-1], "file_unique_id", ""),
+            waiting,
+            source_chat_id=int(CLIP_CHANNEL_VIDEO),
+            source_message_id=int(copied.message_id)
+        )
+        task_saved = True
+        payload["task_id"] = task_id
+        photo_system_update_task(task_id, {
+            "media_type": "image",
+            "photo_ai_queued": True
+        })
+        with _PHOTO_CONFIRM_LOCK:
+            _PHOTO_CONFIRMATIONS.pop(entry_key, None)
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("PHOTO CONFIRM BUTTON REMOVAL FAILED")
+        bot.answer_callback_query(call.id, "An karɓi hoton. AI na bincikawa.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
+        if copied is not None and not task_saved:
+            try:
+                bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(copied.message_id))
+            except Exception:
+                logging.exception("PHOTO CONFIRM FAILURE CLIP COPY CLEANUP FAILED")
+        try:
+            failure_text = (
+                "An karɓi hotonka amma an samu tangarda yayin ci gaba da aikin. "
+                "Kada ka sake turawa yanzu; za mu duba matsalar."
+                if task_saved else
+                "An samu tangardar na’ura wajen karɓar hotonka. "
+                "Don Allah ka sake gwadawa anjima kaɗan."
+            )
+            bot.edit_message_text(
+                failure_text,
+                chat_id=entry["prompt_chat_id"],
+                message_id=entry["prompt_message_id"],
+                reply_markup=None
+            )
+        except Exception:
+            logging.exception("PHOTO TASK FAILURE USER NOTICE FAILED")
+            try:
+                bot.send_message(
+                    int(message.chat.id),
+                    "An samu tangardar na’ura wajen karɓar hotonka. "
+                    "Don Allah ka sake gwadawa anjima kaɗan."
+                )
+            except Exception:
+                logging.exception("PHOTO TASK FAILURE FALLBACK NOTICE FAILED")
+        with _PHOTO_CONFIRM_LOCK:
+            failed_entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+            if failed_entry:
+                failed_entry["processing"] = False
+        bot.answer_callback_query(call.id, "An kasa karɓar hoton. Ka sake gwadawa anjima.", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_other:")))
+def photo_system_other_callback(call):
+    if not call.message or not call.from_user:
+        return
+    user_id = int(call.from_user.id)
+    original_id = int(call.data.split(":", 1)[1])
+    entry_key = (user_id, original_id)
+    with _PHOTO_CONFIRM_LOCK:
+        entry = _PHOTO_CONFIRMATIONS.get(entry_key)
+        if not entry:
+            bot.answer_callback_query(call.id, "Wannan tambayar ta ƙare ko ba taka ba.", show_alert=True)
+            return
+    response = (
+        "<b>Yi Hakuri, idan wani abu daban kakeso ka tuntubi Admin</b>\n\n"
+        "<b>Ni aikina kawai kula da masu siyan fim</b>"
+    )
+    try:
+        bot.edit_message_text(
+            response,
+            chat_id=entry["prompt_chat_id"],
+            message_id=entry["prompt_message_id"],
+            parse_mode="HTML",
+            reply_markup=None
+        )
+        with _PHOTO_CONFIRM_LOCK:
+            _PHOTO_CONFIRMATIONS.pop(entry_key, None)
+        bot.answer_callback_query(call.id, "An karɓi zaɓinka.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM OTHER RESPONSE EDIT FAILED")
+        bot.answer_callback_query(call.id, "An kasa gyara sakon. Ka sake gwadawa.", show_alert=True)
+
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_film:")))
+def photo_system_film_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER) or not call.from_user:
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare ko bai dace ba.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
+    operator_id = int(call.from_user.id)
+    with _PHOTO_LOCK:
+        if task_id in _PHOTO_TASK_LOCKS or operator_id in _PHOTO_ADMIN_SESSIONS:
+            bot.answer_callback_query(call.id, "Kana da wani aikin Photo da kake yi.", show_alert=True)
+            return
+        _PHOTO_TASK_LOCKS[task_id] = operator_id
+        _PHOTO_ADMIN_SESSIONS[operator_id] = {
+            "task_id": task_id, "payload": payload,
+            "checker_message_id": int(call.message.message_id),
+            "stage": "awaiting_title", "files": []
+        }
+    bot.answer_callback_query(call.id, "An buɗe aikin.")
+    bot.send_message(
+        MOVIE_CHECKER,
+        "🎬 PHOTO MOVIE CHECK\n\n"
+        "Ka turo sunan fim idan yana cikin items.\n"
+        "Idan ba ka same shi ba, ka turo video/file ɗin fim ɗin.\n"
+        f"Task: <code>{group_clip_safe(task_id)}</code>",
+        parse_mode="HTML"
+    )
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_none:")))
+def photo_system_none_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "<b>Kayi hakuri, Admin ya duba kuma ya tabbatar mana cewa babu wannan fim din a garemu (Bamu dashi).</b>\n\n"
+            "<b>Mun gode da amfani da AlgaitaBot🙏</b>"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "not_available"}, status="completed")
+        photo_system_complete_checker(call, task_id, "❌ NOT AVAILABLE")
+        bot.answer_callback_query(call.id, "An aika sakon ga customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM NOT-AVAILABLE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_noimfor:")))
+def photo_system_noimfor_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an fara wannan aikin ko ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "<b>Gaskiya Oga wannan hoton daka turo sam bashi da wata makama da zan iya gano wanne fim ne</b>\\n\\n"
+            "<b>Kayi hakuri ka turo min cikakken video dinsa na duba.</b>"
+        )
+        photo_system_update_task(
+            task_id,
+            {"photo_admin_done": True, "photo_admin_outcome": "no_information"},
+            status="completed"
+        )
+        photo_system_complete_checker(call, task_id, "NO INFORMATION")
+        bot.answer_callback_query(call.id, "An aika sakon No Imfor ga customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM NO-IMFOR RESPONSE FAILED")
+        bot.answer_callback_query(
+            call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True
+        )
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_unreleased:")))
+def photo_system_unreleased_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
+    try:
+        photo_system_send_user_photo(
+            payload,
+            "Wannan fim da kake nema Gaskiya ahalin yanzu bai fito ba.\n"
+            "Mun gode da Kasancewa da AlgaitaBot🥰🙏"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "not_released"}, status="completed")
+        photo_system_complete_checker(call, task_id, "NOT RELEASED")
+        bot.answer_callback_query(call.id, "An sanar da customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM UNRELEASED RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_leave:")))
+def photo_system_leave_callback(call):
+    if not call.message or int(call.message.chat.id) != int(MOVIE_CHECKER):
+        bot.answer_callback_query(call.id, "A MOVIE_CHECKER kawai.", show_alert=True)
+        return
+    task_id = call.data.split(":", 1)[1]
+    row, payload = photo_system_get_open_task(task_id, call.message)
+    if not row:
+        bot.answer_callback_query(call.id, "Wannan aikin ya ƙare.", show_alert=True)
+        return
+    if not photo_system_mark_admin_touched(task_id):
+        bot.answer_callback_query(call.id, "An riga an tura wannan hoton zuwa Clip ko aikin ya ƙare.", show_alert=True)
+        return
+    full_name = " ".join(x for x in (
+        str(payload.get("first_name") or "").strip(),
+        str(payload.get("last_name") or "").strip()
+    ) if x) or "Malam"
+    try:
+        photo_system_send_user_photo(
+            payload,
+            f"Malam {group_clip_safe(full_name)} A nemo a Telegram\n"
+            "Na duba hoton kuma gaskiya wannan ya fita daga hurumina\n"
+            "Kasani ni ba mutum bane akwai aiyuka da aka kayyade zanyi, Don haka tintubi ADMIN"
+        )
+        photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "outside_scope"}, status="completed")
+        photo_system_complete_checker(call, task_id, "OUTSIDE SCOPE")
+        bot.answer_callback_query(call.id, "An sanar da customer.")
+    except Exception:
+        logging.exception("PHOTO SYSTEM LEAVE RESPONSE FAILED")
+        bot.answer_callback_query(call.id, "An kasa aika sakon. Ba a goge hoton customer ba.", show_alert=True)
+
+
+def photo_system_finish_order(operator_id, session, movie_title, amount, source, selected_items=None, uploaded_files=None):
+    task_id = str(session["task_id"])
+    payload = dict(session["payload"])
+    payload["checker_message_id"] = int(session["checker_message_id"])
+    order_id, amount, group_key = group_clip_ai_review_create_order(
+        task_id=task_id,
+        payload=payload,
+        movie_title=movie_title,
+        amount=amount,
+        source=source,
+        selected_items=selected_items,
+        uploaded_files=uploaded_files
+    )
+    payment_url = group_clip_create_payment_link(
+        int(payload["user_id"]), order_id, amount, str(movie_title)
+    )
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.add(types.InlineKeyboardButton(
+        "💳 Pay ₦%s" % f"{int(amount):,}", url=payment_url, style="primary"
+    ))
+    keyboard.add(types.InlineKeyboardButton(
+        "👛 Pay with Wallet", callback_data=f"walletpay:{order_id}", style="success"
+    ))
+    company_items = selected_items or [
+        {"title": movie_title, "file_id": x.get("file_id"), "file_name": x.get("file_name", "")}
+        for x in (uploaded_files or [])
+    ]
+    company = group_clip_company_label(movie_title, company_items)
+    caption = group_clip_payment_caption(amount, company)
+    group_clip_delete_previous_order_message(order_id, int(payload["user_id"]))
+    sent = photo_system_send_user_photo(payload, caption, reply_markup=keyboard)
+    group_clip_save_order_message(order_id, int(payload["user_id"]), sent)
+
+    photo_system_update_task(task_id, {
+        "bot1_delivered": True,
+        "movie_order_created": True,
+        "bot_order_id": str(order_id),
+        "order_message_chat_id": int(payload["user_id"]),
+        "order_message_id": int(sent.message_id),
+        "manual_review_payment_sent": True,
+        "photo_admin_done": True
+    }, status="completed")
+    try:
+        bot.edit_message_caption(
+            chat_id=MOVIE_CHECKER,
+            message_id=int(session["checker_message_id"]),
+            caption=(
+                "<b>🖼️ PHOTO MOVIE ORDER — PENDING PAYMENT</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<b>User ID:</b> <code>{int(payload['user_id'])}</code>\n"
+                f"<b>Movie:</b> {group_clip_safe(movie_title)}\n"
+                f"<b>Order ID:</b> <code>{group_clip_safe(order_id)}</code>\n"
+                f"<b>Amount:</b> ₦{int(amount):,}\n"
+                "<b>Status:</b> ⏳ PENDING PAYMENT"
+            ),
+            parse_mode="HTML",
+            reply_markup=None
+        )
+    except Exception:
+        logging.exception("PHOTO SYSTEM ORDER CHECKER UPDATE FAILED")
+    with _PHOTO_LOCK:
+        _PHOTO_ADMIN_SESSIONS.pop(int(operator_id), None)
+        _PHOTO_TASK_LOCKS.pop(task_id, None)
+    bot.send_message(MOVIE_CHECKER, f"✅ An aika Pay Now ga customer.\n🎬 {movie_title}\n💰 ₦{int(amount):,}\n🆔 {order_id}")
+
+
+@bot.message_handler(
+    content_types=["video", "document"],
+    func=lambda m: bool(
+        m and m.chat and int(m.chat.id) == int(MOVIE_CHECKER)
+        and m.from_user and int(m.from_user.id) in _PHOTO_ADMIN_SESSIONS
+    )
+)
+def photo_system_admin_receive_file(message):
+    operator_id = int(message.from_user.id)
+    session = _PHOTO_ADMIN_SESSIONS.get(operator_id)
+    if not session:
+        return
+    if message.video:
+        file_id = message.video.file_id
+        file_name = getattr(message.video, "file_name", None) or "movie_video.mp4"
+    elif message.document:
+        file_id = message.document.file_id
+        file_name = message.document.file_name or "movie_file"
+        if not (message.document.mime_type or "").lower().startswith("video/"):
+            bot.reply_to(message, "A tura video file ne kawai.")
+            return
+    else:
+        return
+    session["files"].append({"file_id": file_id, "file_name": file_name, "file_type": "video"})
+    session["stage"] = "awaiting_title_price"
+    bot.send_message(
+        MOVIE_CHECKER,
+        "An karɓi file. Yanzu ka turo sunan fim da farashi a layi biyu:\n\n"
+        "<code>JARABA\n200</code>",
+        parse_mode="HTML"
+    )
+
+
+@bot.message_handler(
+    content_types=["text"],
+    func=lambda m: bool(
+        m and m.chat and int(m.chat.id) == int(MOVIE_CHECKER)
+        and m.from_user and int(m.from_user.id) in _PHOTO_ADMIN_SESSIONS
+    )
+)
+def photo_system_admin_receive_text(message):
+    operator_id = int(message.from_user.id)
+    session = _PHOTO_ADMIN_SESSIONS.get(operator_id)
+    if not session:
+        return
+    value = (message.text or "").strip()
+    if value.casefold() in ("soke", "cancel", "/cancel"):
+        task_id = str(session["task_id"])
+        with _PHOTO_LOCK:
+            _PHOTO_ADMIN_SESSIONS.pop(operator_id, None)
+            _PHOTO_TASK_LOCKS.pop(task_id, None)
+        bot.reply_to(message, "An soke aikin Photo. Babu order da aka kirkira.")
+        return
+
+    if session.get("stage") == "awaiting_title":
+        if str(session.get("payload", {}).get("photo_ai_match_type") or "").casefold() == "localized_company_title":
+            required_company = str(session.get("payload", {}).get("photo_ai_company") or "").strip()
+            selected, reason = group_clip_find_items_by_title_and_company(value, required_company)
+        else:
+            selected, reason = group_clip_ai_review_find_items_by_title(value)
+        if selected and reason == "matched":
+            try:
+                photo_system_finish_order(
+                    operator_id, session, value, int(selected["price"]),
+                    "items_title", selected_items=selected["items"]
+                )
+            except Exception:
+                logging.exception("PHOTO SYSTEM ITEMS ORDER FAILED")
+                bot.reply_to(message, "An samu matsala wajen kirkirar order. Ba a goge hoton customer ba.")
+            return
+        session["movie_title"] = value
+        session["stage"] = "awaiting_file"
+        bot.reply_to(
+            message,
+            "Ban samu matching title mai inganci a items ba. Ka turo video/file ɗin fim ɗin."
+        )
+        return
+
+    if session.get("stage") == "awaiting_title_price":
+        parts = [x.strip() for x in value.splitlines() if x.strip()]
+        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+            bot.reply_to(message, "Ka turo sunan fim da farashi a layi biyu:\nJARABA\n200")
+            return
+        if not session.get("files"):
+            bot.reply_to(message, "Sai ka fara turo video/file kafin title da price.")
+            return
+        try:
+            photo_system_finish_order(
+                operator_id, session, parts[0], int(parts[1]),
+                "operator_files", uploaded_files=session["files"]
+            )
+        except Exception:
+            logging.exception("PHOTO SYSTEM UPLOADED FILE ORDER FAILED")
+            bot.reply_to(message, "An samu matsala wajen kirkirar order. Ba a goge hoton customer ba.")
+
+
+def photo_system_timeout_worker():
+    # Keep the timeout system available but inactive while the setting is 0.
+    if int(PHOTO_CHECK_TIMEOUT_SECONDS or 0) <= 0:
+        logging.info("PHOTO SYSTEM TIMEOUT WORKER DISABLED (PHOTO_CHECK_TIMEOUT_SECONDS=0)")
+        return
+    while True:
+        try:
+            conn = get_all_chat_db_conn()
+            cur = None
+            try:
+                cur = conn.cursor(cursor_factory=RealDictCursor)
+                cur.execute("""
+                    SELECT task_id, payload
+                    FROM tasks
+                    WHERE status='check'
+                      AND task_type='movie_identification'
+                      AND COALESCE(payload->>'source','')='telegram_private_photo'
+                      AND COALESCE(payload->>'photo_admin_done','false') <> 'true'
+                      AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+                      AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
+                      AND created_at <= NOW() - (%s * INTERVAL '1 second')
+                    ORDER BY created_at ASC
+                    LIMIT 25
+                    FOR UPDATE SKIP LOCKED
+                """, (int(PHOTO_CHECK_TIMEOUT_SECONDS),))
+                rows = cur.fetchall() or []
+                forwarded = 0
+
+                for row in rows:
+                    task_id = str(row.get("task_id"))
+                    payload = group_clip_json_dict(row.get("payload"))
+
+                    # Recheck the decision markers while holding the task row lock.
+                    if (payload.get("photo_admin_done")
+                            or payload.get("photo_admin_touched")
+                            or payload.get("photo_forwarded_to_clip")):
+                        continue
+
+                    user_name = " ".join(
+                        x for x in (
+                            str(payload.get("first_name") or "").strip(),
+                            str(payload.get("last_name") or "").strip()
+                        ) if x
+                    ) or "Unknown"
+                    username = (
+                        "@" + str(payload.get("username"))
+                        if payload.get("username") else "Babu username"
+                    )
+                    original_caption = str(payload.get("caption") or "")
+                    clip_caption = (
+                        "<b>PHOTO DAGA USER — ADMIN BAI DUBA CIKIN MINTI 30 BA</b>\\n"
+                        "━━━━━━━━━━━━━━━━━━━━\\n"
+                        f"<b>Suna:</b> {group_clip_safe(user_name)}\\n"
+                        f"<b>Username:</b> {group_clip_safe(username)}\\n"
+                        f"<b>User ID:</b> <code>{int(payload.get('user_id') or row.get('user_id') or 0)}</code>"
+                    )
+                    if original_caption:
+                        clip_caption += f"\\n\\n<b>Caption na user:</b> {group_clip_safe(original_caption)}"
+                    clip_caption = clip_caption[:1024]
+
+                    photo_file_id = str(
+                        payload.get("photo_file_id")
+                        or payload.get("file_id_bot1")
+                        or ""
+                    )
+                    if not photo_file_id:
+                        logging.error("PHOTO TIMEOUT: task %s has no photo file_id; keeping status=check", task_id)
+                        continue
+
+                    # Forward the photo first. Only a successful Telegram send permits pending.
+                    sent = bot.send_photo(
+                        chat_id=CLIP_CHANNEL_VIDEO,
+                        photo=photo_file_id,
+                        caption=clip_caption,
+                        parse_mode="HTML"
+                    )
+
+                    payload_update = {
+                        "photo_admin_timeout": True,
+                        "photo_admin_timeout_at": datetime.now(timezone.utc).isoformat(),
+                        "photo_forwarded_to_clip": True,
+                        "photo_clip_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "photo_clip_message_id": int(sent.message_id),
+                        "telegram_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "telegram_message_id": int(sent.message_id),
+                        "source_chat_id": int(CLIP_CHANNEL_VIDEO),
+                        "source_message_id": int(sent.message_id),
+                        "file_type": "photo",
+                        "file_id_bot1": photo_file_id
+                    }
+                    cur.execute("""
+                        UPDATE tasks
+                        SET status='pending',
+                            updated_at=NOW(),
+                            payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb
+                        WHERE task_id=%s
+                          AND status='check'
+                          AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+                    """, (json.dumps(payload_update), task_id))
+                    if cur.rowcount:
+                        forwarded += 1
+                    else:
+                        logging.warning(
+                            "PHOTO TIMEOUT: task %s was no longer eligible after Clip delivery",
+                            task_id
+                        )
+
+                conn.commit()
+                if forwarded:
+                    logging.info(
+                        "PHOTO SYSTEM TIMEOUT: %s photos forwarded to Clip and tasks moved check -> pending",
+                        forwarded
+                    )
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if cur:
+                    cur.close()
+                conn.close()
+        except Exception:
+            logging.exception("PHOTO SYSTEM TIMEOUT WORKER FAILED")
+        time.sleep(PHOTO_CHECK_POLL_SECONDS)
+
+
+def photo_system_start_timeout_worker():
+    global _PHOTO_TIMEOUT_THREAD_STARTED
+    # 0 means the feature remains installed but is not started.
+    if int(PHOTO_CHECK_TIMEOUT_SECONDS or 0) <= 0:
+        logging.info("PHOTO SYSTEM TIMEOUT NOT STARTED (disabled setting)")
+        return
+    if _PHOTO_TIMEOUT_THREAD_STARTED:
+        return
+    thread = threading.Thread(
+        target=photo_system_timeout_worker,
+        name="photo-system-timeout",
+        daemon=True
+    )
+    thread.start()
+    _PHOTO_TIMEOUT_THREAD_STARTED = True
+
+
+photo_system_start_timeout_worker()
+
+
+# ============================================================
+# END PHOTO RECEIVER SYSTEM
+# PRIVATE DM ONLY
+# ============================================================
+
+#END
+
+
+# ============================================================
+# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
+# Connection is opened lazily, reused by the same thread, and replaced only
+# when closed/invalid. Three connection attempts are made, 4s apart; then debug is sent and the error is raised.
+# ============================================================
+try:
+    import time as _db_retry_time
+    import threading as _db_retry_threading
+except Exception:
+    pass
+
+_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+
+
+class _PersistentDBCursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._raw.execute(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL execution error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._raw.executemany(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL batch error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def callproc(self, *args, **kwargs):
+        try:
+            return self._raw.callproc(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL procedure error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PersistentDBConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def cursor(self, *args, **kwargs):
+        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+
+    def close(self):
+        # Keep the thread's connection alive for reuse.
+        return None
+
+    def invalidate(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _db_retry_admin_notice(message):
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(int(_db_admin),
+                "🔴 DATABASE CONNECTION ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"{str(message)[:2500]}\n"
+                "An yi ƙoƙarin haɗawa sau 3; tazarar kowanne ƙoƙari daƙiƙa 4.")
+    except Exception:
+        pass
+
+
+def _db_get_persistent_connection(_original_connect):
+    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    if cached is not None:
+        try:
+            if not getattr(cached._raw, "closed", 0):
+                return cached
+        except Exception:
+            pass
+        try:
+            cached.invalidate()
+        except Exception:
+            pass
+        _DB_RETRY_LOCAL.connection = None
+
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            raw = _original_connect()
+            wrapped = _PersistentDBConnection(raw)
+            _DB_RETRY_LOCAL.connection = wrapped
+            return wrapped
+        except Exception as exc:
+            last_error = exc
+            if attempt < 3:
+                _db_retry_time.sleep(4)
+
+    # Stop after round 3 and send one debug notification, rather than retrying
+    # indefinitely or generating hundreds of repeated notices.
+    _db_retry_admin_notice(
+        f"DB connection failed after 3 attempts (4 seconds between attempts). "
+        f"{type(last_error).__name__}: {last_error}"
+    )
+    raise last_error
+
+
+def _install_persistent_db_wrapper(function_name):
+    current = globals().get(function_name)
+    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+        return
+    def _wrapped_connection():
+        return _db_get_persistent_connection(current)
+    _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._original_connection_function = current
+    globals()[function_name] = _wrapped_connection
+
+_install_persistent_db_wrapper("get_all_chat_db_conn")
+_install_persistent_db_wrapper("get_conn")
+
+#END ALL A&B SYSTEM HERE
+
+
+
+
+
+
+
+
+
 
 
 import time
@@ -3752,7 +12876,7 @@ def vip_group_info(call):
 • Fim na musamman  
 Ba tare da sake biyan wani ƙarin kuɗi ba.
 ━━━━━━━━━━━━━━━━━━
-🔒 <b>VIP SUBSCRIPTION</b>
+?? <b>VIP SUBSCRIPTION</b>
 👇👇👇👇👇👇👇
 """
 
@@ -4595,7 +13719,7 @@ Balance: ₦{balance}
         text = f"""Malam {name}
 Yi hakuri baka da kudi a wallet din ka
 
-💰 {name} Wallet
+?? {name} Wallet
 🆔 Wallet ID: <code>{uid}</code>
 
 Balance: ₦0
@@ -4671,7 +13795,7 @@ Balance: ₦{balance}
 Yi hakuri baka da kudi a wallet din ka
 
 💰 {name} Wallet
-🆔 Wallet ID: <code>{uid}</code>
+?? Wallet ID: <code>{uid}</code>
 
 Balance: ₦0
 """
@@ -4816,6 +13940,16 @@ Zabi adadin da zaka deposit zuwa wallet din ka👇👇
 
 
 from datetime import datetime, timedelta
+import html
+import json
+import logging
+
+
+def clean_html(text):
+    if not text:
+        return ""
+    return html.escape(str(text))
+
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("walletpay:"))
 def wallet_pay_handler(call):
@@ -4824,11 +13958,14 @@ def wallet_pay_handler(call):
 
     try:
         _, order_id = call.data.split(":", 1)
-    except:
+    except Exception:
         bot.answer_callback_query(call.id, "Invalid order.")
         return
 
-    # ================= MAIN DB =================
+    # =========================================================
+    # 1. CHECK OLD ORDERS TABLE FIRST
+    # =========================================================
+
     conn = get_conn()
     cur = conn.cursor()
 
@@ -4843,11 +13980,800 @@ def wallet_pay_handler(call):
 
     row = cur.fetchone()
 
+    # =========================================================
+    # 2. IF NOT FOUND IN OLD ORDERS, CHECK NEW AI BOT_ORDER
+    # USE get_all_chat_db_conn(), NOT get_conn()
+    # =========================================================
+
     if not row:
+
         cur.close()
         conn.close()
-        bot.answer_callback_query(call.id, "Order not found.")
-        return
+
+        ai_conn = get_all_chat_db_conn()
+        ai_cur = ai_conn.cursor(
+            cursor_factory=RealDictCursor
+        )
+
+        wallet_conn = None
+        wallet_cur = None
+
+        try:
+
+            ai_cur.execute(
+                """
+                SELECT
+                    id,
+                    user_id,
+                    amount,
+                    paid,
+                    type,
+                    group_key,
+                    selected_movie_title,
+                    selected_movie_year,
+                    task_id,
+                    checker_chat_id,
+                    checker_message_id
+                FROM bot_order
+                WHERE id=%s
+                LIMIT 1
+                """,
+                (str(order_id),)
+            )
+
+            ai_order = ai_cur.fetchone()
+
+            if not ai_order:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Order not found.",
+                    show_alert=True
+                )
+                return
+
+            ai_user_id = int(ai_order.get("user_id") or 0)
+            ai_amount = int(ai_order.get("amount") or 0)
+            ai_paid = int(ai_order.get("paid") or 0)
+
+            group_key = ai_order.get("group_key")
+            movie_title = (
+                ai_order.get("selected_movie_title")
+                or "AI SHORT VIDEO"
+            )
+            movie_year = ai_order.get("selected_movie_year")
+            task_id = ai_order.get("task_id")
+
+            checker_chat_id = ai_order.get("checker_chat_id")
+            checker_message_id = ai_order.get("checker_message_id")
+
+            if ai_user_id != user_id:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "This order does not belong to you.",
+                    show_alert=True
+                )
+                return
+
+            if ai_paid == 1:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Order already paid.",
+                    show_alert=True
+                )
+                return
+
+            if ai_amount <= 0:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Invalid order amount.",
+                    show_alert=True
+                )
+                return
+
+            # -------------------------------------------------
+            # GET CUSTOMER PAYMENT MESSAGE IDS FROM TASKS
+            # -------------------------------------------------
+
+            order_message_chat_id = None
+            order_message_id = None
+
+            if task_id:
+
+                ai_cur.execute(
+                    """
+                    SELECT payload
+                    FROM tasks
+                    WHERE task_id=%s
+                    LIMIT 1
+                    """,
+                    (str(task_id),)
+                )
+
+                task_row = ai_cur.fetchone()
+
+                if task_row:
+
+                    task_payload = task_row.get("payload")
+
+                    if isinstance(task_payload, str):
+
+                        try:
+                            task_payload = json.loads(task_payload)
+                        except Exception:
+                            task_payload = {}
+
+                    if isinstance(task_payload, dict):
+
+                        order_message_chat_id = task_payload.get(
+                            "order_message_chat_id"
+                        )
+
+                        order_message_id = task_payload.get(
+                            "order_message_id"
+                        )
+
+            # -------------------------------------------------
+            # CHECK DELIVERY ITEMS BEFORE TAKING WALLET MONEY
+            # -------------------------------------------------
+
+            if not group_key:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "AI order group key is missing.",
+                    show_alert=True
+                )
+                return
+
+            delivery_items = ai_order_fetch_delivery_items(
+                order_id=order_id,
+                group_key=group_key
+            )
+
+            if not delivery_items:
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Ba a samu fim din da za a tura ba.",
+                    show_alert=True
+                )
+                return
+
+            delivery_items = ai_order_sort_delivery_items(
+                delivery_items
+            )
+
+            total_items = len(delivery_items)
+
+            # -------------------------------------------------
+            # GET TELEGRAM USER INFORMATION
+            # -------------------------------------------------
+
+            try:
+
+                telegram_user = bot.get_chat(
+                    int(user_id)
+                )
+
+                first_name = str(
+                    getattr(telegram_user, "first_name", "") or ""
+                ).strip()
+
+                last_name = str(
+                    getattr(telegram_user, "last_name", "") or ""
+                ).strip()
+
+                tg_username = str(
+                    getattr(telegram_user, "username", "") or ""
+                ).strip()
+
+                full_name = " ".join(
+                    part for part in (first_name, last_name) if part
+                ).strip()
+
+                if not full_name:
+                    full_name = "Malam"
+
+            except Exception:
+
+                logging.exception(
+                    "AI WALLET TELEGRAM USER LOOKUP FAILED user=%s",
+                    user_id
+                )
+
+                full_name = "Malam"
+                tg_username = ""
+
+            safe_full_name = clean_html(full_name)
+            safe_tg_username = clean_html(
+                "@" + tg_username if tg_username else "unknown"
+            )
+
+            # -------------------------------------------------
+            # CHECK WALLET BALANCE
+            # -------------------------------------------------
+
+            wallet_conn = get_wallet_conn()
+            wallet_cur = wallet_conn.cursor()
+
+            wallet_cur.execute(
+                """
+                SELECT balance
+                FROM wallet_balance
+                WHERE user_id=%s
+                FOR UPDATE
+                """,
+                (user_id,)
+            )
+
+            wallet_row = wallet_cur.fetchone()
+            balance = int(wallet_row[0]) if wallet_row else 0
+
+            if balance < ai_amount:
+
+                bot.answer_callback_query(
+                    call.id,
+                    (
+                        f"❌ Insufficient wallet balance\n\n"
+                        f"Your balance: ₦{balance}\n"
+                        f"Movie price: ₦{ai_amount}\n\n"
+                        f"Please click PAY NOW to complete payment."
+                    ),
+                    show_alert=True
+                )
+                return
+
+            # -------------------------------------------------
+            # DEDUCT WALLET BALANCE
+            # -------------------------------------------------
+
+            wallet_cur.execute(
+                """
+                UPDATE wallet_balance
+                SET balance = balance - %s,
+                    updated_at = NOW()
+                WHERE user_id=%s
+                  AND balance >= %s
+                """,
+                (ai_amount, user_id, ai_amount)
+            )
+
+            if wallet_cur.rowcount != 1:
+
+                wallet_conn.rollback()
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Wallet balance could not be deducted.",
+                    show_alert=True
+                )
+                return
+
+            wallet_cur.execute(
+                """
+                INSERT INTO wallet_transactions
+                (user_id, amount, type, reference, description)
+                VALUES (%s,%s,'purchase',%s,'AI Short Video Movie Purchase')
+                """,
+                (user_id, ai_amount, str(order_id))
+            )
+
+            wallet_conn.commit()
+
+            # -------------------------------------------------
+            # MARK AI ORDER AS PAID
+            # -------------------------------------------------
+
+            ai_cur.execute(
+                """
+                UPDATE bot_order
+                SET paid=1,
+                    pay_ref=%s
+                WHERE id=%s
+                  AND user_id=%s
+                  AND paid=0
+                """,
+                (
+                    "WALLET_" + str(order_id),
+                    str(order_id),
+                    user_id
+                )
+            )
+
+            if ai_cur.rowcount != 1:
+
+                ai_conn.rollback()
+
+                # Refund wallet if the order could not be marked paid.
+                wallet_cur.execute(
+                    """
+                    UPDATE wallet_balance
+                    SET balance = balance + %s,
+                        updated_at = NOW()
+                    WHERE user_id=%s
+                    """,
+                    (ai_amount, user_id)
+                )
+
+                wallet_cur.execute(
+                    """
+                    INSERT INTO wallet_transactions
+                    (user_id, amount, type, reference, description)
+                    VALUES (%s,%s,'refund',%s,'AI Wallet Payment Refund')
+                    """,
+                    (
+                        user_id,
+                        ai_amount,
+                        "AI_REFUND_" + str(order_id)
+                    )
+                )
+
+                wallet_conn.commit()
+
+                bot.answer_callback_query(
+                    call.id,
+                    "Order payment update failed. Wallet refunded.",
+                    show_alert=True
+                )
+                return
+
+            ai_conn.commit()
+
+            bot.answer_callback_query(
+                call.id,
+                "Payment successful! Sending your movie.",
+                show_alert=False
+            )
+
+            # -------------------------------------------------
+            # DELETE CUSTOMER ORDER / PAY NOW MESSAGE
+            # -------------------------------------------------
+
+            if order_message_chat_id and order_message_id:
+
+                try:
+
+                    bot.delete_message(
+                        chat_id=int(order_message_chat_id),
+                        message_id=int(order_message_id)
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET CUSTOMER ORDER MESSAGE DELETE FAILED order=%s",
+                        order_id
+                    )
+
+            # -------------------------------------------------
+            # EDIT MOVIE CHECKER MESSAGE TO PAID
+            # REMOVE CHANGE MOVIE BUTTON
+            # -------------------------------------------------
+
+            if checker_chat_id and checker_message_id:
+
+                try:
+
+                    paid_caption = (
+                        "AI MOVIE ORDER — PAID\n\n"
+                        f"User ID: {user_id}\n"
+                        f"Movie: {movie_title}\n"
+                        f"Year: {movie_year or 'N/A'}\n"
+                        f"Order ID: {order_id}\n\n"
+                        "PAYMENT METHOD: WALLET\n"
+                        "STATUS: PAID"
+                    )
+
+                    bot.edit_message_caption(
+                        chat_id=int(checker_chat_id),
+                        message_id=int(checker_message_id),
+                        caption=paid_caption,
+                        reply_markup=None
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET CHECKER MESSAGE EDIT FAILED order=%s",
+                        order_id
+                    )
+
+            # -------------------------------------------------
+            # SEND AI WALLET NOTIFICATION
+            # -------------------------------------------------
+
+            now = (
+                datetime.now() + timedelta(hours=1)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+
+            grouped_titles = {}
+
+            for item in delivery_items:
+
+                title = str(
+                    item.get("title")
+                    or movie_title
+                    or "AI SHORT VIDEO"
+                ).strip()
+
+                item_group_key = (
+                    item.get("group_key")
+                    or f"single_{item.get('item_id')}"
+                )
+
+                if item_group_key not in grouped_titles:
+
+                    grouped_titles[item_group_key] = {
+                        "title": title,
+                        "count": 0
+                    }
+
+                grouped_titles[item_group_key]["count"] += 1
+
+            title_lines = []
+
+            for group in grouped_titles.values():
+
+                if group["count"] > 1:
+
+                    title_lines.append(
+                        f"{group['title']} ({group['count']})"
+                    )
+
+                else:
+
+                    title_lines.append(
+                        group["title"]
+                    )
+
+            ai_titles_text = ", ".join(title_lines)
+            safe_ai_titles = clean_html(ai_titles_text)
+
+            if PAYMENT_NOTIFY_GROUP_WALLET:
+
+                try:
+
+                    bot.send_message(
+                        PAYMENT_NOTIFY_GROUP_WALLET,
+                        f"""🎊✅ <b>AI SHORT VIDEO PAYMENT</b>
+
+👤 <b>Name:</b> {safe_full_name}
+🔗 <b>Username:</b> {safe_tg_username}
+🆔 <b>User ID:</b> <code>{user_id}</code>
+
+🎬 <b>Items:</b> {safe_ai_titles}
+📦 <b>Items Count:</b> {total_items}
+
+🗃 <b>Order ID:</b> <code>{clean_html(order_id)}</code>
+
+💳 <b>Payment Method:</b> Wallet
+💰 <b>Amount:</b> ₦{ai_amount}
+⏰ <b>Time:</b> {now}
+""",
+                        parse_mode="HTML"
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET PAYMENT NOTIFICATION FAILED order=%s",
+                        order_id
+                    )
+
+            # -------------------------------------------------
+            # SEND PAYMENT SUCCESS MESSAGE TO USER
+            # -------------------------------------------------
+
+            greeting_message = (
+                "🎉🎊ALHAMDULILAH 🎈😍\n\n"
+                f"Sannu da kokari {full_name} 🥰\n\n"
+                "An karbi biyan ka 🥰\n"
+                "Kuma ga fim din da ka turo Short video dinsa Complete 😍\n"
+                "👇👇👇👇👇👇👇👇👇"
+            )
+
+            try:
+
+                bot.send_message(
+                    chat_id=user_id,
+                    text=greeting_message
+                )
+
+            except Exception:
+
+                logging.exception(
+                    "AI WALLET CUSTOMER GREETING FAILED order=%s",
+                    order_id
+                )
+
+            # -------------------------------------------------
+            # AUTOMATICALLY DELIVER AI MOVIE FILES
+            # NO DOWNLOAD BUTTON
+            # -------------------------------------------------
+
+            delivered_count = 0
+            failed_count = 0
+
+            for index, item in enumerate(
+                delivery_items,
+                start=1
+            ):
+
+                try:
+
+                    file_id = item.get("file_id")
+
+                    if not file_id:
+
+                        failed_count += 1
+                        continue
+
+                    caption = ai_order_build_caption(
+                        item=item,
+                        item_index=index,
+                        total_items=total_items,
+                        order_title=movie_title
+                    )
+
+                    file_name = str(
+                        item.get("file_name") or ""
+                    ).lower()
+
+                    video_extensions = (
+                        ".mp4",
+                        ".mkv",
+                        ".mov",
+                        ".avi",
+                        ".webm",
+                        ".m4v"
+                    )
+
+                    if file_name.endswith(video_extensions):
+
+                        bot.send_video(
+                            chat_id=user_id,
+                            video=file_id,
+                            caption=caption,
+                            parse_mode="HTML",
+                            supports_streaming=True
+                        )
+
+                    else:
+
+                        bot.send_document(
+                            chat_id=user_id,
+                            document=file_id,
+                            caption=caption,
+                            parse_mode="HTML"
+                        )
+
+                    delivered_count += 1
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET DELIVERY FIRST ATTEMPT FAILED order=%s item=%s",
+                        order_id,
+                        item.get("item_id")
+                    )
+
+                    # Retry once.
+                    try:
+
+                        file_id = item.get("file_id")
+
+                        if not file_id:
+                            raise ValueError("AI delivery file_id is empty")
+
+                        caption = ai_order_build_caption(
+                            item=item,
+                            item_index=index,
+                            total_items=total_items,
+                            order_title=movie_title
+                        )
+
+                        file_name = str(
+                            item.get("file_name") or ""
+                        ).lower()
+
+                        video_extensions = (
+                            ".mp4",
+                            ".mkv",
+                            ".mov",
+                            ".avi",
+                            ".webm",
+                            ".m4v"
+                        )
+
+                        if file_name.endswith(video_extensions):
+
+                            bot.send_video(
+                                chat_id=user_id,
+                                video=file_id,
+                                caption=caption,
+                                parse_mode="HTML",
+                                supports_streaming=True
+                            )
+
+                        else:
+
+                            bot.send_document(
+                                chat_id=user_id,
+                                document=file_id,
+                                caption=caption,
+                                parse_mode="HTML"
+                            )
+
+                        delivered_count += 1
+
+                    except Exception:
+
+                        failed_count += 1
+
+                        logging.exception(
+                            "AI WALLET DELIVERY RETRY FAILED order=%s item=%s",
+                            order_id,
+                            item.get("item_id")
+                        )
+
+            # -------------------------------------------------
+            # DELIVERY FAILURE MESSAGE AND ADMIN ALERT
+            # -------------------------------------------------
+
+            if failed_count > 0:
+
+                admin_username = str(
+                    globals().get(
+                        "ADMIN_USERNAME",
+                        "CEOalgaitabot"
+                    )
+                ).strip().lstrip("@")
+
+                help_markup = InlineKeyboardMarkup()
+
+                help_markup.add(
+                    InlineKeyboardButton(
+                        text="ADMIN HELP",
+                        url=f"https://t.me/{admin_username}"
+                    )
+                )
+
+                try:
+
+                    bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            "❌AN SAMU MATSALA WAJEN AIKO FIM DINKA, "
+                            "TANGARDAR NA'URA🥹\n"
+                            "Dan Allah tuntubi Admin\n"
+                            "👇👇"
+                        ),
+                        reply_markup=help_markup
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET DELIVERY FAILURE MESSAGE FAILED user=%s",
+                        user_id
+                    )
+
+                admin_targets = globals().get("ADMINS") or []
+
+                if not admin_targets:
+
+                    single_admin = globals().get("ADMIN_ID")
+
+                    if single_admin:
+                        admin_targets = [single_admin]
+
+                for admin_id in admin_targets:
+
+                    try:
+
+                        bot.send_message(
+                            chat_id=admin_id,
+                            text=(
+                                "❌ AI WALLET MOVIE DELIVERY FAILED\n\n"
+                                f"User ID: {user_id}\n"
+                                f"Order ID: {order_id}\n"
+                                "Customer's movie delivery failed after retry."
+                            )
+                        )
+
+                    except Exception:
+
+                        logging.exception(
+                            "AI WALLET DELIVERY ADMIN ALERT FAILED admin=%s",
+                            admin_id
+                        )
+
+            # -------------------------------------------------
+            # SEND THANK YOU MESSAGE
+            # -------------------------------------------------
+
+            if delivered_count > 0:
+
+                try:
+
+                    bot.send_message(
+                        chat_id=user_id,
+                        text=(
+                            "Mun gode da amfani da AlgaitaBot🙏\n"
+                            "Fatan zaka ji dadin kallo, idan kana da korafi "
+                            "Tuntubi Admin🤗💚"
+                        )
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "AI WALLET THANK YOU MESSAGE FAILED order=%s",
+                        order_id
+                    )
+
+            logging.info(
+                "AI WALLET ORDER FINISHED order=%s delivered=%s failed=%s",
+                order_id,
+                delivered_count,
+                failed_count
+            )
+
+            return
+
+        except Exception:
+
+            if wallet_conn:
+                try:
+                    wallet_conn.rollback()
+                except Exception:
+                    pass
+
+            if ai_conn:
+                try:
+                    ai_conn.rollback()
+                except Exception:
+                    pass
+
+            logging.exception(
+                "AI WALLET PAYMENT HANDLER FAILED order=%s",
+                order_id
+            )
+
+            bot.answer_callback_query(
+                call.id,
+                "An samu matsala wajen biyan wannan order.",
+                show_alert=True
+            )
+
+            return
+
+        finally:
+
+            if wallet_cur:
+                wallet_cur.close()
+
+            if wallet_conn:
+                wallet_conn.close()
+
+            if ai_cur:
+                ai_cur.close()
+
+            if ai_conn:
+                ai_conn.close()
+
+    # =========================================================
+    # 3. OLD ORDER NOT FOUND — KEEP OLD SYSTEM RESPONSE
+    # =========================================================
+
+    # If an order was not found in either table, this is an
+    # invalid order. The AI branch above already handles this.
+    # This line is reached only for a valid old order.
+    # =========================================================
 
     order_user, amount, paid, order_type = row
 
@@ -4964,6 +14890,9 @@ def wallet_pay_handler(call):
     except:
         tg_username = "unknown"
 
+    safe_full_name = clean_html(full_name)
+    safe_tg_username = clean_html(tg_username)
+
     # ================= FETCH ITEMS =================
     cur.execute(
         """
@@ -4996,6 +14925,7 @@ def wallet_pay_handler(call):
             lines.append(f"{g['title']}")
 
     titles_text = ", ".join(lines) if lines else "N/A"
+    safe_titles_text = clean_html(titles_text)
 
     item_count = sum(g["count"] for g in groups.values())
 
@@ -5011,28 +14941,28 @@ def wallet_pay_handler(call):
     kb.add(
         InlineKeyboardButton(
             "⬇️ DOWNLOAD NOW",
-            callback_data=f"deliver:{order_id}"
+            callback_data=f"deliver:{order_id}",
+            style="success"
         )
+    )
+
+    success_text = (
+        f"🎉 <b>PAYMENT SUCCESSFUL!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Mun Gode {safe_full_name}\n\n"
+        f"💳 <b>Payment Method:</b> Wallet Balance\n"
+        f"🎬 <b>Film:</b> {safe_titles_text}\n"
+        f"📦 <b>Items Count:</b> {item_count}\n"
+        f"💵 <b>Amount Paid:</b> ₦{amount}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"✅ Biyan ya kammala ta wallet! 😊\n"
+        f"Danna DOWNLOAD domin sauke fim din\n"
+        f"👇👇👇"
     )
 
     bot.send_message(
         user_id,
-        f"""🎉 <b>PAYMENT SUCCESSFUL</b>
-You used wallet balance
-
-👤 Name: {full_name}
-🆔 User ID: <code>{user_id}</code>
-
-📦 Items: {item_count}
-🎬 Films: {titles_text}
-
-🗃 Order ID:
-<code>{order_id}</code>
-
-💰 Amount Paid: ₦{amount}
-⏰ Time: {now}
-
-⬇️ DOWNLOAD NOW""",
+        success_text,
         parse_mode="HTML",
         reply_markup=kb
     )
@@ -5042,25 +14972,21 @@ You used wallet balance
 
         bot.send_message(
             PAYMENT_NOTIFY_GROUP_WALLET,
-            f"""✅ <b>NEW PAYMENT SUCCESSFUL</b>
+            f"""✅ <b>NEW PAYMENT RECEIVED (WALLET)</b>
 
-👤 <b>User Full Name:</b> {full_name}
-🔗 <b>User Tag:</b> {tg_username}
+👤 <b>Name:</b> {safe_full_name}
+🔗 <b>Username:</b> {safe_tg_username}
+🆔 <b>User ID:</b> <code>{user_id}</code>
 
-🗃 <b>Order ID:</b>
-<code>{order_id}</code>
+🎬 <b>Items:</b> {safe_titles_text}
+🗃 <b>Order ID:</b> <code>{order_id}</code>
 
 💳 <b>Payment Method:</b> Wallet
-
-🎬 <b>Films:</b> {titles_text}
-
 💰 <b>Amount:</b> ₦{amount}
-
 ⏰ <b>Time:</b> {now}
 """,
             parse_mode="HTML"
         )
-
 
 # ==========================================
 # TRANSFER MONEY START
@@ -5569,7 +15495,7 @@ f"""💰 You received money from your friend
 👤 Sender: {sender_name}
 🆔 User ID: {uid}
 
-💵 Amount: ₦{amount}
+?? Amount: ₦{amount}
 
 ⏰ Time: {now}"""
         )
@@ -5934,7 +15860,7 @@ def howto_update_flow(m):
         state["stage"] = "media"
         bot.send_message(
             m.chat.id,
-            "🎬 Turo <b>VIDEO / DOCUMENT / PHOTO</b>:",
+            "?? Turo <b>VIDEO / DOCUMENT / PHOTO</b>:",
             parse_mode="HTML"
         )
         return
@@ -8003,242 +17929,6 @@ def start_handler(msg):
     bot.send_message(msg.chat.id, "Welcome!")
 
 
-# ========= BUYD (ITEM ONLY | DEEP LINK → DM) =========
-from psycopg2.extras import RealDictCursor
-import uuid
-import time
-import re
-
-@bot.message_handler(func=lambda m: m.text and m.text.startswith("/start groupitem_"))
-def groupitem_deeplink_handler(msg):
-    uid = msg.from_user.id
-    user_name = msg.from_user.first_name or "Customer"
-
-    # ========= PARSE ITEM IDS + GROUP KEYS =========
-    try:
-        raw = msg.text.split("groupitem_", 1)[1]
-        tokens = [x.strip() for x in re.split(r"[_,\s]+", raw) if x.strip()]
-    except Exception:
-        return
-
-    if not tokens:
-        return
-
-    # ✅ SAFE CONNECTION
-    conn = get_conn()
-    if not conn:
-        return
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-
-    item_ids = []
-
-    try:
-        for token in tokens:
-            # ==== IF ID ====
-            if token.isdigit():
-                item_ids.append(int(token))
-
-            # ==== IF GROUP KEY ====
-            else:
-                cur.execute(
-                    "SELECT id FROM items WHERE group_key=%s",
-                    (token,)
-                )
-                rows = cur.fetchall()
-                item_ids.extend([r["id"] for r in rows])
-
-    except Exception:
-        cur.close()
-        conn.close()
-        return
-
-    if not item_ids:
-        cur.close()
-        conn.close()
-        return
-
-    # ========= FETCH ITEMS =========
-    try:
-        placeholders = ",".join(["%s"] * len(item_ids))
-        cur.execute(
-            f"""
-            SELECT id, title, price, file_id, group_key
-            FROM items
-            WHERE id IN ({placeholders})
-            """,
-            tuple(item_ids)
-        )
-        items = cur.fetchall()
-    except Exception:
-        cur.close()
-        conn.close()
-        return
-
-    if not items:
-        cur.close()
-        conn.close()
-        return
-
-    # ========= FILE_ID REQUIRED =========
-    items = [i for i in items if i.get("file_id")]
-    if not items:
-        cur.close()
-        conn.close()
-        return
-
-    item_ids_clean = [i["id"] for i in items]
-
-    # ========= OWNERSHIP CHECK =========
-    try:
-        cur.execute(
-            f"""
-            SELECT 1 FROM user_movies
-            WHERE user_id=%s
-              AND item_id IN ({",".join(["%s"] * len(item_ids_clean))})
-            LIMIT 1
-            """,
-            (uid, *item_ids_clean)
-        )
-        owned = cur.fetchone()
-    except Exception:
-        cur.close()
-        conn.close()
-        return
-
-    if owned:
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("📽 PAID MOVIES", callback_data="my_movies"))
-        bot.send_message(
-            uid,
-            "✅ You have already purchased this movie.\n\n"
-            "Please check your *Paid Movies* to download it again.",
-            parse_mode="Markdown",
-            reply_markup=kb
-        )
-        cur.close()
-        conn.close()
-        return
-
-    # ========= GROUP_KEY PRICING =========
-    groups = {}
-    for i in items:
-        key = i["group_key"] or f"single_{i['id']}"
-        if key not in groups:
-            groups[key] = int(i["price"] or 0)
-
-    total = sum(groups.values())
-    item_count = len(items)
-
-    if total <= 0:
-        cur.close()
-        conn.close()
-        return
-
-    # ========= REUSE / CREATE ORDER =========
-    try:
-        cur.execute(
-            f"""
-            SELECT o.id
-            FROM orders o
-            JOIN order_items oi ON oi.order_id = o.id
-            WHERE o.user_id=%s
-              AND o.paid=0
-              AND oi.item_id IN ({",".join(["%s"] * len(item_ids_clean))})
-            GROUP BY o.id
-            HAVING COUNT(DISTINCT oi.item_id)=%s
-            LIMIT 1
-            """,
-            (uid, *item_ids_clean, len(item_ids_clean))
-        )
-        row = cur.fetchone()
-    except Exception:
-        cur.close()
-        conn.close()
-        return
-
-    if row:
-        order_id = row["id"]
-    else:
-        order_id = str(uuid.uuid4())
-        try:
-            cur.execute(
-                "INSERT INTO orders (id, user_id, amount, paid, type) VALUES (%s,%s,%s,0,'film')",
-                (order_id, uid, total)
-            )
-            for i in items:
-                cur.execute(
-                    """
-                    INSERT INTO order_items (order_id, item_id, file_id, price)
-                    VALUES (%s,%s,%s,%s)
-                    """,
-                    (order_id, i["id"], i["file_id"], int(i["price"] or 0))
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            cur.close()
-            conn.close()
-            return
-
-    # ========= FLUTTERWAVE (An sauya daga Paystack) =========
-    display_title = f"{item_count} film(s)"
-    # Mun kira sabon function din mu na Flutterwave
-    pay_url = create_flutterwave_payment(uid, order_id, total, display_title)
-
-    if not pay_url:
-        bot.send_message(uid, "❌ Sorry, payment gateway is down. Try again later.")
-        cur.close()
-        conn.close()
-        return
-
-    # ========= FIXED TITLE DISPLAY =========
-    unique_titles = [
-        i["title"]
-        for _, i in {
-            (i["group_key"] or f"single_{i['id']}"): i
-            for i in items
-        }.items()
-    ]
-
-    # ========= FINAL UI =========
-    kb = InlineKeyboardMarkup()
-
-    # PAY NOW (TOP ROW)
-    kb.add(
-        InlineKeyboardButton("💳 PAY NOW", url=pay_url)
-    )
-
-    # SECOND ROW
-    kb.row(
-        InlineKeyboardButton("💵Pay with wallet", callback_data=f"walletpay:{order_id}"),
-        InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{order_id}")
-    )
-
-    sent = bot.send_message(
-        uid,
-        f"""🧺 <b>Your order created 🎉</b>
-
-🎬 <b>You will buy:</b>
-{", ".join(unique_titles)}
-
-📦 Films: {item_count}
-💵 Total amount: ₦{total}
-
-👤 <b>Your name is:</b> {user_name}
-🆔 <b>Order ID:</b>
-<code>{order_id}</code>
-""",
-        parse_mode="HTML",
-        reply_markup=kb
-    )
-
-    # ===== STORE MESSAGE FOR AUTO DELETE AFTER PAYMENT =====
-    ORDER_MESSAGES[order_id] = (sent.chat.id, sent.message_id)
-
-    cur.close()
-    conn.close()
-
-
    
 
 
@@ -8470,13 +18160,11 @@ Tura <b>/sendall</b> domin a sake tura items.""",
             conn.close()
 
 
-
-
 import uuid
 import traceback
 from psycopg2.extras import RealDictCursor
 
-# ========= PAY ALL UNPAID (SAFE | GROUP-AWARE | CLEAN VERSION) =========
+# ========= PAY ALL UNPAID (SAFE | GROUP-AWARE | MODERN EDIT FORMAT) =========
 @bot.callback_query_handler(func=lambda c: c.data == "payall:")
 def pay_all_unpaid(call):
     uid = call.from_user.id
@@ -8535,7 +18223,7 @@ def pay_all_unpaid(call):
         if owned_ids:
             kb_owned = InlineKeyboardMarkup()
             kb_owned.add(
-                InlineKeyboardButton("📽 PAID MOVIES", callback_data="my_movies")
+                InlineKeyboardButton("📽 PAID MOVIES", callback_data="my_movies", style="primary")
             )
 
             bot.send_message(
@@ -8584,7 +18272,6 @@ def pay_all_unpaid(call):
         # ==================================================
         order_id = str(uuid.uuid4())
 
-        # Mun saka type='film' domin webhook ya gane
         cur.execute(
             """
             INSERT INTO orders (id, user_id, amount, paid, type)
@@ -8629,7 +18316,7 @@ def pay_all_unpaid(call):
             conn.commit()
 
         # ==================================================
-        # 6️⃣ FLUTTERWAVE (An sauya daga Paystack)
+        # 6️⃣ FLUTTERWAVE PAYMENT LINK
         # ==================================================
         pay_url = create_flutterwave_payment(
             uid,
@@ -8643,7 +18330,7 @@ def pay_all_unpaid(call):
             return
 
         # ==================================================
-        # 7️⃣ DISPLAY
+        # 7️⃣ DISPLAY (MODERN STYLE WITH EDIT MESSAGE)
         # ==================================================
         unique_titles = []
         seen = set()
@@ -8655,45 +18342,57 @@ def pay_all_unpaid(call):
                 unique_titles.append(title)
                 seen.add(key)
 
+        safe_user_name = clean_html(user_name)
+        safe_titles_text = clean_html(", ".join(unique_titles) if unique_titles else "N/A")
+
         kb = InlineKeyboardMarkup()
 
-        # PAY NOW
+        # PAY NOW (CREDIT CARD / FLUTTERWAVE)
         kb.add(
-            InlineKeyboardButton("💳 PAY NOW", url=pay_url)
+            InlineKeyboardButton("💳 PAY NOW 💳", url=pay_url, style="success")
         )
 
-        # NEW WALLET BUTTON (LIKE GROUPITEM)
+        # WALLET & CANCEL BUTTONS (WITH COLOR STYLES)
         kb.row(
-            InlineKeyboardButton("💵Pay with wallet", callback_data=f"walletpay:{order_id}"),
-            InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{order_id}")
+            InlineKeyboardButton("💰 Pay with Wallet", callback_data=f"walletpay:{order_id}", style="primary"),
+            InlineKeyboardButton("❌ Cancel Order", callback_data=f"cancel:{order_id}", style="danger")
         )
 
-        sent = bot.send_message(
-            uid,
-            f"""🧺 <b>PAY ALL UNPAID ORDERS</b>
-
-👤 <b>Your name is:</b> {user_name}
-
-🎬 <b>Films:</b>
-{", ".join(unique_titles)}
-
-📦 <b>Films:</b> {len(item_ids)}
-🗂 <b>G-orders:</b> {len(groups)}
-
-💵 <b>Total amount:</b> ₦{total_amount}
-
-🆔 <b>Order ID:</b>
-<code>{order_id}</code>
-""",
-            parse_mode="HTML",
-            reply_markup=kb
+        payment_text = (
+            "💳⚡ <b>FLUTTERWAVE SIMPLE PAYMENT</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Barka {safe_user_name}\n"
+            "You want buy these movies\n\n"
+            f"🎬 <b>Films:</b> {safe_titles_text}\n\n"
+            f"📦 <b>TOTAL FILMS:</b> {len(item_ids)}\n"
+            f"🗃 <b>GROUPS:</b> {len(groups)}\n"
+            f"💵 <b>TOTAL PRICE:</b> ₦{total_amount}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Danna Pay now da ke kasa don biya nan take.\n"
+            "Click pay now 👇"
         )
 
-        # ===== STORE MESSAGE FOR AUTO DELETE AFTER PAYMENT =====
-        ORDER_MESSAGES[order_id] = (sent.chat.id, sent.message_id)
+        try:
+            # Yi edit na tsohon saƙo maimakon tura sabo
+            bot.edit_message_text(
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+                text=payment_text,
+                parse_mode="HTML",
+                reply_markup=kb
+            )
+            ORDER_MESSAGES[order_id] = (call.message.chat.id, call.message.message_id)
+        except:
+            # Idan edit ɗin bai yiwu ba, zai tura sabon saƙo a matsayin madadi
+            sent = bot.send_message(
+                uid,
+                payment_text,
+                parse_mode="HTML",
+                reply_markup=kb
+            )
+            ORDER_MESSAGES[order_id] = (sent.chat.id, sent.message_id)
 
     except Exception:
-        # Don kiyaye bot din daga tsayawa idan akwai error
         print(traceback.format_exc())
         pass
 
@@ -8703,6 +18402,259 @@ def pay_all_unpaid(call):
             conn.close()
         except:
             pass
+
+
+
+# ==================================================
+# CHECKOUT HANDLER (INDEPENDENT FUNCTION)
+# ==================================================
+@bot.callback_query_handler(func=lambda c: c.data == "checkout")
+def handle_checkout_callback(c):
+    try:
+        uid = c.from_user.id
+        user_name = c.from_user.first_name or "Customer"
+    except:
+        return
+
+    try:
+        rows = get_cart(uid)
+
+        if not rows:
+            bot.answer_callback_query(c.id, "❌ Cart ɗinka babu komai.")
+            return
+
+        groups = {}
+        total = 0
+
+        for item_id, title, price, file_id, group_key in rows:
+
+            if not file_id:
+                continue
+
+            p = int(price or 0)
+            if p <= 0:
+                continue
+
+            key = group_key if group_key else f"single_{item_id}"
+
+            if key not in groups:
+                groups[key] = {
+                    "price": p,
+                    "items": []
+                }
+
+            groups[key]["items"].append((item_id, title, file_id))
+
+        if not groups:
+            bot.answer_callback_query(c.id, "❌ Babu item mai delivery a cart.")
+            return
+
+        # ==================================================
+        # REMOVE OWNED MOVIES
+        # ==================================================
+        conn = None
+        cur = None
+
+        try:
+            conn = get_conn()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+
+            all_ids = []
+            for g in groups.values():
+                for item_id, _, _ in g["items"]:
+                    all_ids.append(item_id)
+
+            if all_ids:
+                cur.execute(
+                    f"""
+                    SELECT item_id FROM user_movies
+                    WHERE user_id=%s
+                    AND item_id IN ({",".join(["%s"]*len(all_ids))})
+                    """,
+                    (uid, *all_ids)
+                )
+
+                owned_ids = {r["item_id"] for r in cur.fetchall()}
+            else:
+                owned_ids = set()
+
+            if owned_ids:
+                kb_owned = InlineKeyboardMarkup()
+                kb_owned.add(
+                    InlineKeyboardButton(
+                        "📽 PAID MOVIES",
+                        callback_data="my_movies",
+                        style="primary"
+                    )
+                )
+
+                bot.send_message(
+                    uid,
+                    "You have already purchased this movie.\n\nYou can view or download it again below 👇",
+                    reply_markup=kb_owned
+                )
+                bot.answer_callback_query(c.id)
+                return
+
+        except:
+            return
+
+        finally:
+            try:
+                if cur:
+                    cur.close()
+                if conn:
+                    conn.close()
+            except:
+                pass
+
+        # ==================================================
+        # CALCULATE TOTAL
+        # ==================================================
+        for g in groups.values():
+            total += g["price"]
+
+        if total <= 0:
+            bot.answer_callback_query(c.id, "❌ Farashi bai dace ba.")
+            return
+
+        order_id = str(uuid.uuid4())
+
+        # ==================================================
+        # CREATE ORDER
+        # ==================================================
+        conn = None
+        cur = None
+
+        try:
+            conn = get_conn()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+
+            cur.execute(
+                "INSERT INTO orders (id,user_id,amount,paid,type) VALUES (%s,%s,%s,0,'film')",
+                (order_id, uid, total)
+            )
+
+            for g in groups.values():
+                for item_id, title, file_id in g["items"]:
+                    cur.execute(
+                        """
+                        INSERT INTO order_items
+                        (order_id,item_id,file_id,price)
+                        VALUES (%s,%s,%s,%s)
+                        """,
+                        (order_id, item_id, file_id, g["price"])
+                    )
+
+            conn.commit()
+
+        except:
+            if conn:
+                conn.rollback()
+            return
+
+        finally:
+            try:
+                if cur:
+                    cur.close()
+                if conn:
+                    conn.close()
+            except:
+                pass
+
+        # ==================================================
+        # CLEAR CART
+        # ==================================================
+        try:
+            clear_cart(uid)
+        except:
+            pass
+
+        # ==================================================
+        # FLUTTERWAVE PAYMENT
+        # ==================================================
+        try:
+            pay_url = create_flutterwave_payment(
+                uid,
+                order_id,
+                total,
+                "Cart Order"
+            )
+        except:
+            return
+
+        if not pay_url:
+            return
+
+        # ==================================================
+        # FORMAT DISPLAY (MODERN STYLE WITH EDIT MESSAGE)
+        # ==================================================
+        unique_titles = []
+        seen = set()
+
+        for key, g in groups.items():
+            first_item = g["items"][0]
+            title = first_item[1]
+            if key not in seen:
+                unique_titles.append(title)
+                seen.add(key)
+
+        item_count = sum(len(g["items"]) for g in groups.values())
+
+        safe_user_name = clean_html(user_name)
+        safe_titles_text = clean_html(", ".join(unique_titles) if unique_titles else "N/A")
+
+        kb = InlineKeyboardMarkup()
+
+        # PAY NOW (CREDIT CARD / FLUTTERWAVE)
+        kb.add(
+            InlineKeyboardButton("💳 PAY NOW 💳", url=pay_url, style="success")
+        )
+
+        # WALLET & CANCEL BUTTONS (WITH COLOR STYLES)
+        kb.row(
+            InlineKeyboardButton("💰 Pay with Wallet", callback_data=f"walletpay:{order_id}", style="primary"),
+            InlineKeyboardButton("❌ Cancel Order", callback_data=f"cancel:{order_id}", style="danger")
+        )
+
+        payment_text = (
+            "💳⚡ <b>FLUTTERWAVE SIMPLE PAYMENT</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"Barka {safe_user_name}\n"
+            "You want buy these movies\n\n"
+            f"🎬 <b>Films:</b> {safe_titles_text}\n\n"
+            f"📦 <b>TOTAL FILMS:</b> {item_count}\n"
+            f"🗃 <b>GROUPS:</b> {len(groups)}\n"
+            f"💵 <b>TOTAL PRICE:</b> ₦{total}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "Danna Pay now da ke kasa don biya nan take.\n"
+            "Click pay now 👇"
+        )
+
+        try:
+            bot.edit_message_text(
+                chat_id=c.message.chat.id,
+                message_id=c.message.message_id,
+                text=payment_text,
+                parse_mode="HTML",
+                reply_markup=kb
+            )
+            ORDER_MESSAGES[order_id] = (c.message.chat.id, c.message.message_id)
+        except:
+            sent = bot.send_message(
+                uid,
+                payment_text,
+                parse_mode="HTML",
+                reply_markup=kb
+            )
+            ORDER_MESSAGES[order_id] = (sent.chat.id, sent.message_id)
+
+        bot.answer_callback_query(c.id)
+
+    except Exception:
+        print(traceback.format_exc())
+        pass
+
 
 
 
@@ -9363,13 +19315,170 @@ def receive_hausa_titles(m):
     bot.send_message(uid, "📸 Yanzu turo poster + caption (suna da farashi)")
 
 
+
 # ===============================
 # FINALIZE (UPLOAD + DB) WITH PREFIX CASHBACK (C200) - PRESERVE SPACES
+# + AUTOMATIC ORIGINAL MOVIE NAME REGISTRATION
 # ===============================
+
 from telebot.apihelper import ApiTelegramException
 import time
 import uuid
+import re
 from datetime import datetime
+
+# ============================================================
+# ORIGINAL MOVIE TITLE DETECTION
+# ============================================================
+
+def series_find_original_movie_name(caption):
+
+    lines = [
+        line.strip()
+        for line in (caption or "").splitlines()
+        if line.strip()
+    ]
+
+    if len(lines) < 2:
+        return None
+
+    year_pattern = re.compile(
+        r"^(.+?)\s*-\s*((?:18|19|20|21)\d{2})$"
+    )
+
+    for line in lines[1:]:
+
+        if re.fullmatch(
+            r"[cC]\s*\d[\d,]*",
+            line
+        ):
+            continue
+
+        if re.fullmatch(
+            r"\d[\d,]*",
+            line
+        ):
+            continue
+
+        match = year_pattern.fullmatch(line)
+
+        if not match:
+            continue
+
+        original_title = match.group(1).strip()
+        release_year = int(match.group(2))
+
+        if not original_title:
+            continue
+
+        return {
+            "original_title": original_title,
+            "release_year": release_year
+        }
+
+    return None
+
+
+# ============================================================
+# SAVE ORIGINAL MOVIE NAME
+# ============================================================
+
+def series_save_original_movie_name(group_key, caption):
+
+    movie_data = series_find_original_movie_name(caption)
+
+    if not movie_data:
+        print(
+            "ℹ️ ORIGINAL MOVIE TITLE NOT FOUND. "
+            "MOVIES_NAME WAS NOT CHANGED."
+        )
+        return {
+            "status": "not_found"
+        }
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            INSERT INTO movies_name (
+                group_key,
+                original_title,
+                release_year
+            )
+            VALUES (%s, %s, %s)
+            ON CONFLICT (group_key) DO NOTHING
+            RETURNING group_key
+            """,
+            (
+                str(group_key),
+                movie_data["original_title"],
+                movie_data["release_year"]
+            )
+        )
+
+        inserted = cur.fetchone()
+
+        if inserted:
+            conn.commit()
+
+            print(
+                "✅ ORIGINAL MOVIE NAME SAVED:",
+                movie_data["original_title"],
+                movie_data["release_year"],
+                group_key
+            )
+
+            return {
+                "status": "inserted",
+                "original_title": movie_data["original_title"],
+                "release_year": movie_data["release_year"]
+            }
+
+        conn.rollback()
+
+        print(
+            "ℹ️ MOVIE GROUP KEY ALREADY EXISTS. "
+            "EXISTING MOVIES_NAME RECORD PRESERVED:",
+            group_key
+        )
+
+        return {
+            "status": "already_exists"
+        }
+
+    except Exception as e:
+
+        if conn:
+            conn.rollback()
+
+        print(
+            "❌ ORIGINAL MOVIE NAME SAVE ERROR:",
+            repr(e)
+        )
+
+        return {
+            "status": "database_error",
+            "error": str(e)
+        }
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ===============================
+# FINALIZE (UPLOAD + DB) WITH PREFIX CASHBACK (C200) - PRESERVE SPACES
+# ===============================
 
 @bot.message_handler(
     content_types=["photo"],
@@ -9566,6 +19675,54 @@ def series_finalize(m):
     cur.close()
     conn.close()
 
+    # ============================================================
+    # AUTOMATIC ORIGINAL MOVIE NAME REGISTRATION
+    # ============================================================
+
+    movie_name_status = "error"
+
+    if item_ids:
+
+        original_name_result = series_save_original_movie_name(
+            group_key,
+            data
+        )
+
+        if original_name_result["status"] == "inserted":
+
+            movie_name_status = "done"
+
+            print(
+                "✅ MOVIES_NAME REGISTRATION COMPLETED:",
+                group_key
+            )
+
+        elif original_name_result["status"] == "not_found":
+
+            movie_name_status = "error"
+
+            print(
+                "❌ ORIGINAL TITLE - YEAR NOT FOUND."
+            )
+
+        elif original_name_result["status"] == "already_exists":
+
+            movie_name_status = "error"
+
+            print(
+                "❌ MOVIES_NAME RECORD ALREADY EXISTS:",
+                group_key
+            )
+
+        else:
+
+            movie_name_status = "error"
+
+            print(
+                "❌ MOVIES_NAME REGISTRATION FAILED:",
+                original_name_result.get("error", "Unknown error")
+            )
+
     # ================= PUBLIC POST =================
     try:
         display_price = f"{price:,}" if has_comma else str(price)
@@ -9594,15 +19751,29 @@ def series_finalize(m):
     except Exception as e:
         print(f"Public Post Error: {e}")
 
-    # Final message
+    # ================= FINAL MESSAGE =================
+
+    movie_name_message = (
+        "📽Movie name:Done✅"
+        if movie_name_status == "done"
+        else "📽Movie name:Error ❌"
+    )
+
     bot.edit_message_text(
         f"✅ Completed.\n{len(item_ids)}/{total_files} saved successfully.",
         ADMIN_ID,
         progress_msg.message_id
     )
 
-    bot.send_message(uid, f"🎉 Series an adana dukka lafiya.\n💰 Cashback: ₦{cashback_amount}")
+    bot.send_message(
+        uid,
+        f"🎉 Series an adana dukka lafiya.\n"
+        f"💰 Cashback: ₦{cashback_amount}\n"
+        f"{movie_name_message}"
+    )
+
     del series_sessions[uid]
+
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -9615,241 +19786,6 @@ def handle_callback(c):
         return
 
     
-
-
-    from psycopg2.extras import RealDictCursor
-    import uuid
-
-    # ==================================================
-    # CHECKOUT (CART)
-    # ==================================================
-    if data == "checkout":
-
-        rows = get_cart(uid)
-
-        if not rows:
-            bot.answer_callback_query(c.id, "❌ Cart ɗinka babu komai.")
-            return
-
-        groups = {}
-        total = 0
-
-        for item_id, title, price, file_id, group_key in rows:
-
-            if not file_id:
-                continue
-
-            p = int(price or 0)
-            if p <= 0:
-                continue
-
-            key = group_key if group_key else f"single_{item_id}"
-
-            if key not in groups:
-                groups[key] = {
-                    "price": p,
-                    "items": []
-                }
-
-            groups[key]["items"].append((item_id, title, file_id))
-
-        if not groups:
-            bot.answer_callback_query(c.id, "❌ Babu item mai delivery a cart.")
-            return
-
-        # ==================================================
-        # REMOVE OWNED MOVIES
-        # ==================================================
-        conn = None
-        cur = None
-
-        try:
-            conn = get_conn()
-            cur = conn.cursor(cursor_factory=RealDictCursor)
-
-            all_ids = []
-            for g in groups.values():
-                for item_id, _, _ in g["items"]:
-                    all_ids.append(item_id)
-
-            if all_ids:
-                cur.execute(
-                    f"""
-                    SELECT item_id FROM user_movies
-                    WHERE user_id=%s
-                    AND item_id IN ({",".join(["%s"]*len(all_ids))})
-                    """,
-                    (uid, *all_ids)
-                )
-
-                owned_ids = {r["item_id"] for r in cur.fetchall()}
-            else:
-                owned_ids = set()
-
-            if owned_ids:
-                kb_owned = InlineKeyboardMarkup()
-                kb_owned.add(
-                    InlineKeyboardButton(
-                        "📽 PAID MOVIES",
-                        callback_data="my_movies"
-                    )
-                )
-
-                bot.send_message(
-                    uid,
-                    "You have already purchased this movie.\n\nYou can view or download it again below 👇",
-                    reply_markup=kb_owned
-                )
-                return
-
-        except:
-            return
-
-        finally:
-            try:
-                if cur:
-                    cur.close()
-                if conn:
-                    conn.close()
-            except:
-                pass
-
-        # ==================================================
-        # CALCULATE TOTAL
-        # ==================================================
-        for g in groups.values():
-            total += g["price"]
-
-        if total <= 0:
-            bot.answer_callback_query(c.id, "❌ Farashi bai dace ba.")
-            return
-
-        order_id = str(uuid.uuid4())
-
-        # ==================================================
-        # CREATE ORDER
-        # ==================================================
-        conn = None
-        cur = None
-
-        try:
-            conn = get_conn()
-            cur = conn.cursor(cursor_factory=RealDictCursor)
-
-            # Mun kara type='film' domin Flutterwave Webhook ya gane
-            cur.execute(
-                "INSERT INTO orders (id,user_id,amount,paid,type) VALUES (%s,%s,%s,0,'film')",
-                (order_id, uid, total)
-            )
-
-            for g in groups.values():
-                for item_id, title, file_id in g["items"]:
-                    cur.execute(
-                        """
-                        INSERT INTO order_items
-                        (order_id,item_id,file_id,price)
-                        VALUES (%s,%s,%s,%s)
-                        """,
-                        (order_id, item_id, file_id, g["price"])
-                    )
-
-            conn.commit()
-
-        except:
-            if conn:
-                conn.rollback()
-            return
-
-        finally:
-            try:
-                if cur:
-                    cur.close()
-                if conn:
-                    conn.close()
-            except:
-                pass
-
-        # ==================================================
-        # CLEAR CART
-        # ==================================================
-        try:
-            clear_cart(uid)
-        except:
-            pass
-
-        # ==================================================
-        # FLUTTERWAVE (An sauya daga Paystack)
-        # ==================================================
-        try:
-            # An yi amfani da create_flutterwave_payment yadda ka bukata
-            pay_url = create_flutterwave_payment(
-                uid,
-                order_id,
-                total,
-                "Cart Order"
-            )
-        except:
-            return
-
-        if not pay_url:
-            return
-
-        # ==================================================
-        # FORMAT DISPLAY (LIKE PAYALL)
-        # ==================================================
-        unique_titles = []
-        seen = set()
-
-        for key, g in groups.items():
-            first_item = g["items"][0]
-            title = first_item[1]
-            if key not in seen:
-                unique_titles.append(title)
-                seen.add(key)
-
-        item_count = sum(len(g["items"]) for g in groups.values())
-
-        kb = InlineKeyboardMarkup()
-
-        # TOP ROW
-        kb.add(
-            InlineKeyboardButton("💳 PAY NOW", url=pay_url)
-        )
-
-        # SECOND ROW (NEW WALLET SYSTEM ADDED)
-        kb.row(
-            InlineKeyboardButton("💵Pay with wallet", callback_data=f"walletpay:{order_id}"),
-            InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{order_id}")
-        )
-
-        sent = bot.send_message(
-            uid,
-            f"""🧺 <b>CART CHECKOUT</b>
-
-👤 <b>Your name is:</b> {user_name}
-
-🎬 <b>Films:</b>
-{", ".join(unique_titles)}
-
-📦 <b>Films:</b> {item_count}
-🗂 <b>G-orders:</b> {len(groups)}
-
-💵 <b>Total amount:</b> ₦{total}
-
-🆔 <b>Order ID:</b>
-<code>{order_id}</code>
-""",
-            parse_mode="HTML",
-            reply_markup=kb
-        )
-
-        # ===== NEW: STORE MESSAGE FOR WEBHOOK AUTO DELETE =====
-        ORDER_MESSAGES[order_id] = (sent.chat.id, sent.message_id)
-
-        bot.answer_callback_query(c.id)
-        return
-
-
 
 
     
@@ -11254,7 +21190,7 @@ def sales_report_scheduler():
         time.sleep(20)
 
 
-# ================== START SERVER ==================
+## ================== START SERVER ==================
 if __name__ == "__main__":
 
     if BOT_MODE == "webhook":
