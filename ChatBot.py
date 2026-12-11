@@ -6437,9 +6437,10 @@ def group_clip_send_ai_not_identified_to_user(payload):
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
-        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
-        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; idan akwai fim din zan sanar da kai.</b>\n\n"
-        "<b>Mun gode sosai 🙏</b>"
+        "<b>Na duba hoton da ka turo kuma na duba duk fina-finan da suke hannuna, "
+        "amma ban gan shi ba.</b>\\n\\n"
+        "<b>Amma kada ka damu. Na aika saƙon zuwa Admin zai duba. "
+        "Ka jira sanarwata kaɗan don Allah. 🙏</b>"
     )
 
     sent = bot.copy_message(
@@ -8570,8 +8571,10 @@ _install_persistent_db_wrapper("get_conn")
 
 
 
-
 #END BOT 1 A SYSTEM CONTINUE IS DOWN
+
+
+
 
 
 # =============================================================
@@ -10022,8 +10025,10 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         # stored original photo with its new caption, then delete the old photo.
         ack = photo_system_send_user_photo_replacement(
             task_id, user_id, photo_id,
-            "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\\n\\n"
-            "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+            "<b>Na duba hoton da ka turo kuma na duba duk fina-finan da suke hannuna, "
+            "amma ban gan shi ba.</b>\\n\\n"
+            "<b>Amma kada ka damu. Na aika saƙon zuwa Admin zai duba. "
+            "Ka jira sanarwata kaɗan don Allah. 🙏</b>"
         )
         photo_system_update_task(task_id, {
             "ack_message_id": int(ack.message_id),
@@ -10039,10 +10044,18 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
 
 
 def photo_system_send_user_photo_replacement(task_id, user_id, photo_file_id, caption, parse_mode="HTML"):
-    """Send first, persist its ID, then best-effort delete prior tracked task messages."""
-    sent = bot.send_photo(chat_id=int(user_id), photo=photo_file_id,
-                          caption=caption, parse_mode=parse_mode)
+    """
+    Replace this task's customer-facing message safely:
+    send new photo -> persist new ID -> delete this task's old messages.
+    """
+    sent = bot.send_photo(
+        chat_id=int(user_id),
+        photo=photo_file_id,
+        caption=caption,
+        parse_mode=parse_mode
+    )
     new_id = int(sent.message_id)
+
     conn = get_all_chat_db_conn()
     cur = None
     old_ids = []
@@ -10051,32 +10064,79 @@ def photo_system_send_user_photo_replacement(task_id, user_id, photo_file_id, ca
         cur.execute("SELECT payload FROM tasks WHERE task_id=%s", (str(task_id),))
         row = cur.fetchone()
         old_payload = group_clip_json_dict(row[0] if row else {})
-        old_ids = list(old_payload.get("user_task_message_ids") or [])
-        ids = list(dict.fromkeys([int(x) for x in old_ids if str(x).isdigit()] + [new_id]))
+
+        # Earlier replacement messages plus original media and initial ACK.
+        old_ids.extend(old_payload.get("user_task_message_ids") or [])
+        for key in (
+            "user_photo_message_id",
+            "user_video_message_id",
+            "ack_message_id",
+            "not_found_ack_message_id",
+            "payment_proof_user_message_id",
+            "latest_user_task_message_id",
+        ):
+            value = old_payload.get(key)
+            if value is not None:
+                old_ids.append(value)
+
+        clean_old_ids = []
+        seen = set()
+        for value in old_ids:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            if value > 0 and value != new_id and value not in seen:
+                seen.add(value)
+                clean_old_ids.append(value)
+
+        history = []
+        for value in (old_payload.get("user_task_message_ids") or []):
+            try:
+                value = int(value)
+                if value > 0 and value not in history:
+                    history.append(value)
+            except (TypeError, ValueError):
+                continue
+        if new_id not in history:
+            history.append(new_id)
+
         cur.execute("""
             UPDATE tasks
             SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
                 updated_at=NOW()
             WHERE task_id=%s
-        """, (json.dumps({"user_task_message_ids": ids,
-                          "latest_user_task_message_id": new_id}), str(task_id)))
+        """, (json.dumps({
+            "user_task_message_ids": history,
+            "latest_user_task_message_id": new_id,
+            "latest_user_task_message_chat_id": int(user_id),
+            "last_bot1_message_id": new_id,
+            "last_bot1_message_chat_id": int(user_id)
+        }), str(task_id)))
+        if cur.rowcount != 1:
+            raise RuntimeError("PHOTO_REPLACEMENT_TASK_NOT_FOUND")
         conn.commit()
     except Exception:
         conn.rollback()
-        logging.exception("PHOTO REPLACEMENT ID SAVE FAILED task=%s message=%s", task_id, new_id)
+        logging.exception(
+            "PHOTO REPLACEMENT ID SAVE FAILED task=%s message=%s; old messages retained",
+            task_id, new_id
+        )
+        # Do not delete the old message if the new message ID was not persisted.
         return sent
     finally:
         if cur:
             cur.close()
         conn.close()
-    for old_id in old_ids:
+
+    for old_id in clean_old_ids:
         try:
-            old_id = int(old_id)
-            if old_id != new_id:
-                bot.delete_message(int(user_id), old_id)
+            bot.delete_message(int(user_id), int(old_id))
         except Exception:
-            logging.info("PHOTO OLD TASK MESSAGE ALREADY MISSING task=%s message=%s",
-                         task_id, old_id, exc_info=True)
+            logging.info(
+                "PHOTO OLD TASK MESSAGE ALREADY MISSING/UNDELETABLE task=%s message=%s",
+                task_id, old_id, exc_info=True
+            )
     return sent
 
 
@@ -10224,6 +10284,16 @@ def photo_system_process_completed_task(task_id, payload, result_json):
         user_id, order_id, amount, movie_title, int(movie_year or 0),
         payment_url, payload=payload, selected_items=selected_items
     )
+    photo_system_update_task(task_id, {
+        "order_message_chat_id": int(user_id),
+        "order_message_id": int(payment_message.message_id),
+        "last_bot1_message_chat_id": int(user_id),
+        "last_bot1_message_id": int(payment_message.message_id),
+        "user_task_message_ids": list(dict.fromkeys(
+            [int(x) for x in (payload.get("user_task_message_ids") or []) if str(x).isdigit()]
+            + [int(payment_message.message_id)]
+        ))
+    }, status="completed")
     group_clip_delete_user_submission(payload)
     group_clip_update_payload = {
         "bot1_delivered": True,
@@ -11392,9 +11462,6 @@ _install_persistent_db_wrapper("get_conn")
 
 
 
-
-
-
 #END
 
 #END ALL A&B SYSTEM HERE
@@ -12475,7 +12542,7 @@ def handle_send_posters_command(message):
                 try:
                     bot.edit_message_text(
                         f"🚀 **Ana Turawa User Posters...**\n\n"
-                        f"👤 **Target User:** `{target_user_id}`\n"
+                        f"?? **Target User:** `{target_user_id}`\n"
                         f"📸 **An Tura:** `{sent_count}`\n"
                         f"⏭ **An Yi Skip (In Memory):** `{skipped_count}`\n"
                         f"📊 **Binciken DB:** `{index}/{total_found}`",
