@@ -4814,7 +4814,7 @@ ADMIN_SHORT = -1006071517884
 CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_BAN_SECONDS = 24 * 60 * 60
 CLIP_USER_RESTRICTION_SECONDS = 2 * 60 * 60
-CLIP_RESULT_CHECK_INTERVAL = 15
+CLIP_RESULT_CHECK_INTERVAL = 3
 CLIP_RESULT_THREAD_STARTED = False
 _CLIP_RESULT_LOCK = threading.Lock()
 _CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
@@ -6372,6 +6372,32 @@ def group_clip_view_pending_orders(call):
 
 
 
+def group_clip_record_task_message(task_id, field, chat_id, message_id):
+    """Persist every Bot 1 replacement message ID for this task."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps({
+            field: int(message_id),
+            "last_bot1_message_chat_id": int(chat_id),
+            "last_bot1_message_id": int(message_id)
+        }), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("TASK MESSAGE ID SAVE FAILED task=%s field=%s", task_id, field)
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
 def group_clip_delete_user_submission(payload):
     """Delete the customer's original DM video and its acknowledgement."""
     payload = group_clip_json_dict(payload)
@@ -6423,6 +6449,8 @@ def group_clip_send_ai_not_identified_to_user(payload):
         caption=caption,
         parse_mode="HTML"
     )
+    group_clip_record_task_message(payload.get("task_id"), "ai_not_identified_user_message_id",
+                                   user_id, sent.message_id)
     group_clip_delete_user_submission(payload)
     return sent
 
@@ -6445,6 +6473,8 @@ def group_clip_send_not_found_to_user(payload):
         caption=caption,
         parse_mode="HTML"
     )
+    group_clip_record_task_message(payload.get("task_id"), "not_found_user_message_id",
+                                   user_id, sent.message_id)
     group_clip_delete_user_submission(payload)
     return sent
 
@@ -6470,11 +6500,13 @@ def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_
         types.InlineKeyboardButton("Akwai ✅", callback_data=f"aireview_yes:{task_id}"),
         types.InlineKeyboardButton("Babu ❌", callback_data=f"aireview_no:{task_id}")
     )
-    return bot.copy_message(chat_id=MOVIE_CHECKER,
+    sent = bot.copy_message(chat_id=MOVIE_CHECKER,
                             from_chat_id=int(payload["telegram_chat_id"]),
                             message_id=int(payload["telegram_message_id"]),
                             caption=caption,parse_mode="HTML",
                             reply_markup=keyboard)
+    group_clip_record_task_message(task_id, "checker_message_id", MOVIE_CHECKER, sent.message_id)
+    return sent
 
 
 def group_clip_mark_task_not_found(
@@ -8538,8 +8570,8 @@ _install_persistent_db_wrapper("get_conn")
 
 
 
-#END BOT 1 A SYSTEM CONTINUE IS DOWN
 
+#END BOT 1 A SYSTEM CONTINUE IS DOWN
 
 
 # =============================================================
@@ -9988,13 +10020,10 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         # Keep the original customer photo until a reviewer chooses an outcome.
         # The acknowledgement is text-only; final outcome/order will resend the
         # stored original photo with its new caption, then delete the old photo.
-        ack = bot.send_message(
-            chat_id=user_id,
-            text=(
-                "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
-                "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
-            ),
-            parse_mode="HTML"
+        ack = photo_system_send_user_photo_replacement(
+            task_id, user_id, photo_id,
+            "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\\n\\n"
+            "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
         )
         photo_system_update_task(task_id, {
             "ack_message_id": int(ack.message_id),
@@ -10006,6 +10035,48 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
             task_id
         )
 
+    return sent
+
+
+def photo_system_send_user_photo_replacement(task_id, user_id, photo_file_id, caption, parse_mode="HTML"):
+    """Send first, persist its ID, then best-effort delete prior tracked task messages."""
+    sent = bot.send_photo(chat_id=int(user_id), photo=photo_file_id,
+                          caption=caption, parse_mode=parse_mode)
+    new_id = int(sent.message_id)
+    conn = get_all_chat_db_conn()
+    cur = None
+    old_ids = []
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT payload FROM tasks WHERE task_id=%s", (str(task_id),))
+        row = cur.fetchone()
+        old_payload = group_clip_json_dict(row[0] if row else {})
+        old_ids = list(old_payload.get("user_task_message_ids") or [])
+        ids = list(dict.fromkeys([int(x) for x in old_ids if str(x).isdigit()] + [new_id]))
+        cur.execute("""
+            UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
+                updated_at=NOW()
+            WHERE task_id=%s
+        """, (json.dumps({"user_task_message_ids": ids,
+                          "latest_user_task_message_id": new_id}), str(task_id)))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO REPLACEMENT ID SAVE FAILED task=%s message=%s", task_id, new_id)
+        return sent
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+    for old_id in old_ids:
+        try:
+            old_id = int(old_id)
+            if old_id != new_id:
+                bot.delete_message(int(user_id), old_id)
+        except Exception:
+            logging.info("PHOTO OLD TASK MESSAGE ALREADY MISSING task=%s message=%s",
+                         task_id, old_id, exc_info=True)
     return sent
 
 
@@ -10025,11 +10096,23 @@ def photo_system_process_completed_task(task_id, payload, result_json):
     payload["image_match_type"] = match_type
     result_type = str(result_json.get("result_type") or "").strip().casefold()
     if match_type == "payment_proof" or result_type == "payment_proof":
-        photo_system_update_task(
-            task_id,
-            {"bot1_delivered": True, "photo_ignored_payment_proof": True},
-            status="completed"
+        proof_photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+        proof_caption = (
+            "<b>Na ga ka turo shaidar biyan kuɗi.</b>\\n\\n"
+            "<b>Wannan ba hurumina ba ne. Ka tuntubi Admin don Allah.</b>"
         )
+        if proof_photo_id:
+            proof_message = photo_system_send_user_photo_replacement(
+                task_id, user_id, proof_photo_id, proof_caption
+            )
+        else:
+            proof_message = bot.send_message(user_id, proof_caption, parse_mode="HTML")
+        photo_system_update_task(task_id, {
+            "payment_proof_user_message_id": int(proof_message.message_id),
+            "ack_message_id": int(proof_message.message_id),
+            "bot1_delivered": True,
+            "photo_ignored_payment_proof": True
+        }, status="completed")
         return
     raw_title = (
         result_json.get("movie_title")
@@ -11307,6 +11390,12 @@ _install_persistent_db_wrapper("get_all_chat_db_conn")
 _install_persistent_db_wrapper("get_conn")
 
 
+
+
+
+
+
+#END
 
 #END ALL A&B SYSTEM HERE
 
@@ -18380,7 +18469,7 @@ def admin_gift_start(c):
     bot.answer_callback_query(c.id)
     bot.send_message(
         c.from_user.id,
-        "👤 Turo <b>USER ID</b> wanda za a bawa kyauta:",
+        "?? Turo <b>USER ID</b> wanda za a bawa kyauta:",
         parse_mode="HTML"
     )
 
