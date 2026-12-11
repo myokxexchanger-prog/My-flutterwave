@@ -849,17 +849,53 @@ ON customers(last_interaction_at)
 """)
 
 
+
 # ================= MOVIES NAME TABLE =================
 
 chat_cur.execute("""
 CREATE TABLE IF NOT EXISTS movies_name (
     id BIGSERIAL PRIMARY KEY,
-    group_key TEXT UNIQUE NOT NULL,
+    group_key TEXT UNIQUE,
     original_title TEXT,
     release_year INTEGER,
     lead_actors TEXT
 )
 """)
+
+# Ensure all required columns exist even if the table
+# was previously created with an incomplete structure.
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS id BIGSERIAL
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS group_key TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS original_title TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS release_year INTEGER
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS lead_actors TEXT
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_name_group_key
+ON movies_name (group_key)
+""")
+
+
 
 
 
