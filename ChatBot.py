@@ -196,10 +196,6 @@ def ensure_bot_order_items_table():
 
 
 # =============================
-# RUN MIGRATION ONCE AT STARTUP
-# =============================
-
-ensure_bot_order_items_table()
 
 
 # =============================
@@ -285,6 +281,10 @@ def ensure_bot_order_table():
 
 ensure_bot_order_table()
 
+# RUN MIGRATION ONCE AT STARTUP
+# =============================
+
+ensure_bot_order_items_table()
 
 
 
