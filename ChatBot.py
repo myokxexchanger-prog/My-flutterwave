@@ -7,6 +7,8 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeybo
 import psycopg2
 import time
 import os
+import logging
+
 
 # ======================
 # DATABASE CONNECTION
