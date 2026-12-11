@@ -7,8 +7,6 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeybo
 import psycopg2
 import time
 import os
-import logging
-
 
 # ======================
 # DATABASE CONNECTION
@@ -105,143 +103,6 @@ def get_all_chat_db_conn():
 # ============================================================
 
 
-
-
-# ==========================================
-# ENSURE MOVIES_NAME TABLE
-# AUTO CREATE + AUTO MIGRATION
-# ==========================================
-
-def ensure_movies_name_table():
-    conn = None
-    cur = None
-
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-
-        # 1. CREATE TABLE IF NOT EXISTS
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS movies_name (
-                id BIGSERIAL PRIMARY KEY,
-                group_key TEXT UNIQUE NOT NULL,
-                original_title TEXT,
-                release_year INTEGER,
-                lead_actors TEXT
-            )
-        """)
-
-        # 2. ENSURE ALL COLUMNS EXIST
-        cur.execute("""
-            ALTER TABLE movies_name
-            ADD COLUMN IF NOT EXISTS group_key TEXT
-        """)
-
-        cur.execute("""
-            ALTER TABLE movies_name
-            ADD COLUMN IF NOT EXISTS original_title TEXT
-        """)
-
-        cur.execute("""
-            ALTER TABLE movies_name
-            ADD COLUMN IF NOT EXISTS release_year INTEGER
-        """)
-
-        cur.execute("""
-            ALTER TABLE movies_name
-            ADD COLUMN IF NOT EXISTS lead_actors TEXT
-        """)
-
-        # 3. FIX EMPTY GROUP KEYS IN OLD RECORDS
-        # Legacy values are temporary and unique per row.
-        cur.execute("""
-            UPDATE movies_name
-            SET group_key = 'LEGACY_' || id::TEXT
-            WHERE group_key IS NULL OR TRIM(group_key) = ''
-        """)
-
-        # 4. FIX DUPLICATE GROUP KEYS
-        cur.execute("""
-            WITH duplicates AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY group_key
-                           ORDER BY id
-                       ) AS rn
-                FROM movies_name
-            )
-            UPDATE movies_name AS m
-            SET group_key = 'LEGACY_' || m.id::TEXT
-            FROM duplicates AS d
-            WHERE m.id = d.id
-              AND d.rn > 1
-        """)
-
-        # 5. ENSURE UNIQUE + NOT NULL
-        cur.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            idx_movies_name_group_key_unique
-            ON movies_name(group_key)
-        """)
-
-        cur.execute("""
-            ALTER TABLE movies_name
-            ALTER COLUMN group_key SET NOT NULL
-        """)
-
-        conn.commit()
-
-        print("✅ MOVIES_NAME TABLE VERIFIED SUCCESSFULLY")
-
-        try:
-            bot.send_message(
-                ADMIN_ID,
-                "✅ MOVIES_NAME DATABASE FIX SUCCESSFUL\n"
-                "All required columns have been verified."
-            )
-        except Exception:
-            pass
-
-    except Exception as e:
-
-        if conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-
-        print("❌ MOVIES_NAME TABLE MIGRATION ERROR:", e)
-
-        try:
-            bot.send_message(
-                ADMIN_ID,
-                f"❌ MOVIES_NAME TABLE AUTO FIX ERROR:\n{e}"
-            )
-        except Exception:
-            pass
-
-    finally:
-        if cur:
-            try:
-                cur.close()
-            except Exception:
-                pass
-
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
-# ==========================================
-# RUN AUTOMATICALLY WHEN BOT STARTS
-# ==========================================
-ensure_movies_name_table()
-
-
-
-
 # =============================
 # ENSURE BOT_ORDER_ITEMS TABLE STRUCTURE
 # =============================
@@ -333,6 +194,10 @@ def ensure_bot_order_items_table():
 
 
 # =============================
+# RUN MIGRATION ONCE AT STARTUP
+# =============================
+
+ensure_bot_order_items_table()
 
 
 # =============================
@@ -418,10 +283,6 @@ def ensure_bot_order_table():
 
 ensure_bot_order_table()
 
-# RUN MIGRATION ONCE AT STARTUP
-# =============================
-
-ensure_bot_order_items_table()
 
 
 
@@ -986,53 +847,17 @@ ON customers(last_interaction_at)
 """)
 
 
-
 # ================= MOVIES NAME TABLE =================
 
 chat_cur.execute("""
 CREATE TABLE IF NOT EXISTS movies_name (
     id BIGSERIAL PRIMARY KEY,
-    group_key TEXT UNIQUE,
+    group_key TEXT UNIQUE NOT NULL,
     original_title TEXT,
     release_year INTEGER,
     lead_actors TEXT
 )
 """)
-
-# Ensure all required columns exist even if the table
-# was previously created with an incomplete structure.
-
-chat_cur.execute("""
-ALTER TABLE movies_name
-ADD COLUMN IF NOT EXISTS id BIGSERIAL
-""")
-
-chat_cur.execute("""
-ALTER TABLE movies_name
-ADD COLUMN IF NOT EXISTS group_key TEXT
-""")
-
-chat_cur.execute("""
-ALTER TABLE movies_name
-ADD COLUMN IF NOT EXISTS original_title TEXT
-""")
-
-chat_cur.execute("""
-ALTER TABLE movies_name
-ADD COLUMN IF NOT EXISTS release_year INTEGER
-""")
-
-chat_cur.execute("""
-ALTER TABLE movies_name
-ADD COLUMN IF NOT EXISTS lead_actors TEXT
-""")
-
-chat_cur.execute("""
-CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_name_group_key
-ON movies_name (group_key)
-""")
-
-
 
 
 
@@ -4249,6 +4074,9 @@ def movies_name_channel_handler(m):
 
 
 
+
+
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4724,7 +4552,7 @@ def bot1_clip_video_yes_callback(call):
         try:
             bot.send_message(
                 message.chat.id,
-                "An samu tangardar na’ura wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima kaɗan."
+                "❌ An samu matsala wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima."
             )
         except Exception:
             logging.exception("CONFIRMED VIDEO FAILURE NOTICE FAILED")
@@ -4814,46 +4642,10 @@ ADMIN_SHORT = -1006071517884
 CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_BAN_SECONDS = 24 * 60 * 60
 CLIP_USER_RESTRICTION_SECONDS = 2 * 60 * 60
-CLIP_RESULT_CHECK_INTERVAL = 3
+CLIP_RESULT_CHECK_INTERVAL = 2
 CLIP_RESULT_THREAD_STARTED = False
 _CLIP_RESULT_LOCK = threading.Lock()
 _CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
-# The result worker performs no database reads while idle. A newly committed
-# task wakes it; while work remains undelivered it checks for AI COMPLETE results.
-_CLIP_RESULT_WAKE_EVENT = threading.Event()
-
-
-def group_clip_wake_result_worker(task_id=None):
-    """Wake the result worker after a new AI task has been committed."""
-    try:
-        _CLIP_RESULT_WAKE_EVENT.set()
-        logging.info("BOT1 RESULT WORKER WOKEN task=%s", task_id or "unknown")
-    except Exception:
-        logging.exception("BOT1 RESULT WORKER WAKE FAILED task=%s", task_id or "unknown")
-
-
-def group_clip_has_undelivered_tasks():
-    """True while any movie-identification task still awaits Bot 1 delivery."""
-    conn = None
-    cur = None
-    try:
-        conn = group_clip_get_db_conn_retry("private video task")
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT EXISTS (
-                SELECT 1 FROM tasks
-                WHERE task_type='movie_identification'
-                  AND COALESCE(payload->>'bot1_delivered','false') <> 'true'
-                  AND status NOT IN ('failed','cancelled','rejected')
-            )
-        """)
-        row = cur.fetchone()
-        return bool(row and row[0])
-    finally:
-        if cur:
-            cur.close()
-        if conn:
-            conn.close()
 # Active Change Movie sessions: one pending replacement per operator.
 _CHANGE_MOVIE_SESSIONS = {}
 _CHANGE_MOVIE_LOCK = threading.Lock()
@@ -5152,28 +4944,6 @@ def group_clip_private_message_failed(message):
         logging.exception("PRIVATE MESSAGE FAILURE NOTICE FAILED")
 
 
-# DB connection retry for incoming media tasks: never acknowledge before a task is saved.
-def group_clip_get_db_conn_retry(context="media task"):
-    last_error = None
-    for attempt in range(1, 4):
-        try:
-            return get_all_chat_db_conn()
-        except Exception as exc:
-            last_error = exc
-            logging.exception("ALL CHAT DB CONNECTION FAILED (%s) attempt %s/3", context, attempt)
-            if attempt < 3:
-                time.sleep(1)
-    try:
-        bot.send_message(
-            CLIP_ADMIN_ID,
-            "❌ ALL CHAT DB CONNECTION FAILED AFTER 3 ATTEMPTS\n"
-            f"Context: {context}\nError: {str(last_error)[:2500]}"
-        )
-    except Exception:
-        logging.exception("DB CONNECTION FAILURE DEBUG NOTIFICATION FAILED")
-    raise last_error
-
-
 # ============================================================
 # 9. TASK CREATION — ALL CHAT DB
 # ============================================================
@@ -5186,10 +4956,9 @@ def group_clip_create_task(message, video_info, ack_message,
     user = message.from_user
     source_chat_id = int(source_chat_id if source_chat_id is not None else message.chat.id)
     source_message_id = int(source_message_id if source_message_id is not None else message.message_id)
-    conn = None
+    conn = get_all_chat_db_conn()
     cur = None
     try:
-        conn = group_clip_get_db_conn_retry("admin short media task")
         cur = conn.cursor()
         cur.execute(
             "SELECT id FROM chat_messages WHERE telegram_chat_id=%s AND telegram_message_id=%s LIMIT 1",
@@ -5246,7 +5015,6 @@ def group_clip_create_task(message, video_info, ack_message,
               video_info["file_id"], video_info["file_unique_id"], video_info["file_name"],
               video_info["mime_type"], video_info["file_size"], getattr(user, "language_code", None)))
         conn.commit()
-        group_clip_wake_result_worker(task_id)
         logging.info("PRIVATE VIDEO TASK CREATED: %s", task_id)
         return str(task_id)
     except Exception:
@@ -5256,8 +5024,7 @@ def group_clip_create_task(message, video_info, ack_message,
     finally:
         if cur:
             cur.close()
-        if conn:
-            conn.close()
+        conn.close()
 
 
 # ============================================================
@@ -5413,7 +5180,6 @@ def group_clip_admin_short_create_task(message, media, relay_message=None):
                 int(relay_media["file_size"] or 0)
             ))
         conn.commit()
-        group_clip_wake_result_worker(task_id)
         logging.info("ADMIN_SHORT AI TASK CREATED task=%s message=%s", task_id, message_id)
         return task_id, True
     except Exception:
@@ -6372,32 +6138,6 @@ def group_clip_view_pending_orders(call):
 
 
 
-def group_clip_record_task_message(task_id, field, chat_id, message_id):
-    """Persist every Bot 1 replacement message ID for this task."""
-    conn = get_all_chat_db_conn()
-    cur = None
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE tasks
-            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
-                updated_at=NOW()
-            WHERE task_id=%s
-        """, (json.dumps({
-            field: int(message_id),
-            "last_bot1_message_chat_id": int(chat_id),
-            "last_bot1_message_id": int(message_id)
-        }), str(task_id)))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        logging.exception("TASK MESSAGE ID SAVE FAILED task=%s field=%s", task_id, field)
-    finally:
-        if cur:
-            cur.close()
-        conn.close()
-
-
 def group_clip_delete_user_submission(payload):
     """Delete the customer's original DM video and its acknowledgement."""
     payload = group_clip_json_dict(payload)
@@ -6437,10 +6177,9 @@ def group_clip_send_ai_not_identified_to_user(payload):
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
-        "<b>Na duba hoton da ka turo kuma na duba duk fina-finan da suke hannuna, "
-        "amma ban gan shi ba.</b>\\n\\n"
-        "<b>Amma kada ka damu. Na aika saƙon zuwa Admin zai duba. "
-        "Ka jira sanarwata kaɗan don Allah. 🙏</b>"
+        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
+        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; idan akwai fim din zan sanar da kai.</b>\n\n"
+        "<b>Mun gode sosai 🙏</b>"
     )
 
     sent = bot.copy_message(
@@ -6450,8 +6189,6 @@ def group_clip_send_ai_not_identified_to_user(payload):
         caption=caption,
         parse_mode="HTML"
     )
-    group_clip_record_task_message(payload.get("task_id"), "ai_not_identified_user_message_id",
-                                   user_id, sent.message_id)
     group_clip_delete_user_submission(payload)
     return sent
 
@@ -6474,8 +6211,6 @@ def group_clip_send_not_found_to_user(payload):
         caption=caption,
         parse_mode="HTML"
     )
-    group_clip_record_task_message(payload.get("task_id"), "not_found_user_message_id",
-                                   user_id, sent.message_id)
     group_clip_delete_user_submission(payload)
     return sent
 
@@ -6501,13 +6236,11 @@ def group_clip_send_not_found_to_checker(payload, movie_title, movie_year, task_
         types.InlineKeyboardButton("Akwai ✅", callback_data=f"aireview_yes:{task_id}"),
         types.InlineKeyboardButton("Babu ❌", callback_data=f"aireview_no:{task_id}")
     )
-    sent = bot.copy_message(chat_id=MOVIE_CHECKER,
+    return bot.copy_message(chat_id=MOVIE_CHECKER,
                             from_chat_id=int(payload["telegram_chat_id"]),
                             message_id=int(payload["telegram_message_id"]),
                             caption=caption,parse_mode="HTML",
                             reply_markup=keyboard)
-    group_clip_record_task_message(task_id, "checker_message_id", MOVIE_CHECKER, sent.message_id)
-    return sent
 
 
 def group_clip_mark_task_not_found(
@@ -6839,7 +6572,7 @@ def group_clip_admin_delete_pending_orders(message):
 
 
 # ============================================================
-# 19. COMPLETED TASK WORKER — EVENT-DRIVEN SLEEP UNTIL NEW TASK
+# 19. COMPLETED TASK POLLER — EVERY TWO SECONDS
 # ============================================================
 def group_clip_check_completed_tasks():
     if not _CLIP_RESULT_DELIVERY_LOCK.acquire(blocking=False):
@@ -6877,37 +6610,15 @@ def group_clip_check_completed_tasks():
 
 
 def group_clip_result_worker():
-    logging.info("AIFIMS RESULT WORKER STARTED — EVENT-DRIVEN IDLE SLEEP")
+    logging.info("AIFIMS RESULT WORKER STARTED — CHECK EVERY 2 SECONDS")
     group_clip_debug("AIfims result worker ya fara aiki")
-    # One startup check recovers tasks that were already in flight before restart.
-    _CLIP_RESULT_WAKE_EVENT.set()
     while True:
-        # No database access occurs between wake-ups while the worker is idle.
-        _CLIP_RESULT_WAKE_EVENT.wait()
-        _CLIP_RESULT_WAKE_EVENT.clear()
-        while True:
-            try:
-                # Drain every available COMPLETE result before deciding to sleep.
-                group_clip_check_completed_tasks()
-                has_work = group_clip_has_undelivered_tasks()
-            except Exception:
-                logging.exception("AIFIMS RESULT WORKER ERROR — WILL RETRY")
-                # A DB error must not put the worker permanently to sleep.
-                has_work = True
+        try:
+            group_clip_check_completed_tasks()
+        except Exception:
+            logging.exception("AIFIMS RESULT WORKER ERROR — WILL RETRY")
+        time.sleep(CLIP_RESULT_CHECK_INTERVAL)
 
-            if not has_work:
-                # Close the race where a task arrives just as the worker is
-                # about to sleep: task creation sets this event after commit.
-                if _CLIP_RESULT_WAKE_EVENT.is_set():
-                    _CLIP_RESULT_WAKE_EVENT.clear()
-                    continue
-                break
-
-            # Work is still outstanding (including AI jobs not yet COMPLETE).
-            # Keep all result handling awake and check again after 15 seconds,
-            # or immediately if another user submits a task.
-            _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
-            _CLIP_RESULT_WAKE_EVENT.clear()
 
 def group_clip_start_result_worker():
     global CLIP_RESULT_THREAD_STARTED
@@ -7015,7 +6726,7 @@ def bot1_group_video_receiver(message):
             logging.exception("GROUP VIDEO TASK SAVE FAILED")
             try:
                 bot.edit_message_caption(chat_id=message.from_user.id,message_id=ack_message.message_id,
-                    caption="<b>An samu tangardar na’ura wajen karɓar bidiyonka. Don Allah ka sake gwadawa anjima kaɗan.</b>",
+                    caption="<b>Yi hakuri, an samu matsala wajen ajiye bidiyonka.\nDon Allah ka sake gwadawa anjima.</b>",
                     parse_mode="HTML")
             except Exception: logging.exception("TASK FAILURE NOTICE FAILED")
             return
@@ -8326,257 +8037,6 @@ def ai_order_send_payment_notification(
 #END
 
 
-# ============================================================
-# DATABASE CONNECTION ISOLATION + SAFE RECOVERY
-# - get_conn() and get_all_chat_db_conn() MUST NEVER share a connection.
-# - Each function has its own thread-local persistent connection.
-# - A failed SQL statement rolls back its aborted transaction.
-# - Broken connections are discarded and reconnected on next request.
-# - Connection attempts are limited to 3.
-# - Repeated identical admin notices are rate-limited.
-# ============================================================
-
-try:
-    import time as _db_retry_time
-    import threading as _db_retry_threading
-except Exception:
-    pass
-
-_DB_RETRY_LOCAL = globals().setdefault(
-    "_DB_RETRY_LOCAL",
-    _db_retry_threading.local()
-)
-_DB_NOTICE_LOCK = globals().setdefault(
-    "_DB_NOTICE_LOCK",
-    _db_retry_threading.Lock()
-)
-_DB_NOTICE_LAST = globals().setdefault("_DB_NOTICE_LAST", {})
-_DB_NOTICE_COOLDOWN = 600  # one identical notice per database per 10 minutes
-
-
-def _db_error_reason(exc):
-    """Return a short, useful diagnosis without hiding the original error."""
-    name = type(exc).__name__
-    message = str(exc)
-    low = message.casefold()
-
-    if "infailedsqltransaction" in name.casefold() or "current transaction is aborted" in low:
-        return (
-            "Transaction ya lalace bayan SQL error. An yi ROLLBACK domin "
-            "query na gaba ya samu damar aiki."
-        )
-    if "does not exist" in low and ("relation" in low or "table" in low):
-        return (
-            "Table bai wanzu a database/schema da wannan connection yake gani ba. "
-            "A duba database URL da schema; ba a ƙirƙiri table marar tabbas kai tsaye ba."
-        )
-    if "column" in low and "does not exist" in low:
-        return (
-            "Column bai wanzu a table ɗin da query yake amfani da shi ba. "
-            "A duba migration/schema na wannan database."
-        )
-    if any(token in name.casefold() for token in ("operationalerror", "interfaceerror")):
-        return (
-            "Connection ya samu matsala ko ya yanke. An cire tsohon connection; "
-            "za a sake haɗuwa a sabon kira."
-        )
-    return "An samu SQL/database error. An yi rollback domin kada transaction ya ci gaba da zama aborted."
-
-
-def _db_retry_admin_notice(message, database_key="database", dedupe_key=None):
-    """Log every failure, but rate-limit repeated Telegram notices."""
-    try:
-        _db_logger = globals().get("logging")
-        if _db_logger:
-            _db_logger.error(
-                "DATABASE ERROR [%s] | %s",
-                database_key,
-                str(message)[:1600]
-            )
-
-        signature = str(dedupe_key or message).strip().casefold()
-        now = _db_retry_time.monotonic()
-        notice_key = (str(database_key), signature)
-
-        with _DB_NOTICE_LOCK:
-            previous = _DB_NOTICE_LAST.get(notice_key, 0)
-            if now - previous < _DB_NOTICE_COOLDOWN:
-                return
-            _DB_NOTICE_LAST[notice_key] = now
-
-        _db_bot = globals().get("bot")
-        _db_admin = globals().get("ADMIN_ID")
-        if _db_bot and _db_admin:
-            _db_bot.send_message(
-                int(_db_admin),
-                "🔴 DATABASE ERROR\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Database: {database_key}\n"
-                f"{str(message)[:2200]}\n"
-                "An rage maimaita wannan debug iri ɗaya na minti 10."
-            )
-    except Exception:
-        pass
-
-
-class _PersistentDBCursor:
-    def __init__(self, raw, owner):
-        self._raw = raw
-        self._owner = owner
-
-    def _handle_sql_error(self, exc, operation):
-        reason = _db_error_reason(exc)
-        self._owner.rollback_after_error(exc)
-        _db_retry_admin_notice(
-            f"{operation}: {type(exc).__name__}: {exc}\n"
-            f"Dalili/gyara: {reason}",
-            database_key=self._owner.database_key,
-            dedupe_key=f"{type(exc).__name__}:{str(exc)[:500]}"
-        )
-
-    def execute(self, *args, **kwargs):
-        try:
-            return self._raw.execute(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL execution error")
-            raise
-
-    def executemany(self, *args, **kwargs):
-        try:
-            return self._raw.executemany(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL batch error")
-            raise
-
-    def callproc(self, *args, **kwargs):
-        try:
-            return self._raw.callproc(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL procedure error")
-            raise
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-
-class _PersistentDBConnection:
-    def __init__(self, raw, database_key):
-        self._raw = raw
-        self.database_key = str(database_key)
-
-    def cursor(self, *args, **kwargs):
-        return _PersistentDBCursor(
-            self._raw.cursor(*args, **kwargs),
-            self
-        )
-
-    def close(self):
-        # Existing application code calls close() after each operation.
-        # Keep this thread-local connection available for reuse.
-        return None
-
-    def rollback_after_error(self, exc):
-        try:
-            self._raw.rollback()
-        except Exception:
-            self.invalidate()
-            return
-
-        # Connection-level failures require a fresh connection next time.
-        error_name = type(exc).__name__.casefold()
-        if any(token in error_name for token in ("operationalerror", "interfaceerror")):
-            self.invalidate()
-
-    def invalidate(self):
-        try:
-            self._raw.close()
-        except Exception:
-            pass
-
-        connections = getattr(_DB_RETRY_LOCAL, "connections", {})
-        if connections.get(self.database_key) is self:
-            connections.pop(self.database_key, None)
-        _DB_RETRY_LOCAL.connections = connections
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-
-def _db_get_persistent_connection(database_key, original_connect):
-    # Separate cache entries are essential:
-    # get_conn = MAIN MOVIE DATABASE (items/series)
-    # get_all_chat_db_conn = ALL CHAT DATABASE (customers/tasks/orders)
-    connections = getattr(_DB_RETRY_LOCAL, "connections", None)
-    if connections is None:
-        connections = {}
-        _DB_RETRY_LOCAL.connections = connections
-
-    cached = connections.get(database_key)
-    if cached is not None:
-        try:
-            if not getattr(cached._raw, "closed", 0):
-                return cached
-        except Exception:
-            pass
-        try:
-            cached.invalidate()
-        except Exception:
-            pass
-        connections.pop(database_key, None)
-
-    last_error = None
-    for attempt in range(1, 4):
-        try:
-            raw = original_connect()
-            wrapped = _PersistentDBConnection(raw, database_key)
-            connections[database_key] = wrapped
-            return wrapped
-        except Exception as exc:
-            last_error = exc
-            if attempt < 3:
-                _db_retry_time.sleep(4)
-
-    _db_retry_admin_notice(
-        "Connection ya kasa bayan ƙoƙari 3 (tazarar daƙiƙa 4). "
-        f"{type(last_error).__name__}: {last_error}\n"
-        "Za a sake gwadawa ne idan wani sabon aiki ya nemi connection.",
-        database_key=database_key,
-        dedupe_key="connection_failed_after_3_attempts"
-    )
-    raise last_error
-
-
-def _install_persistent_db_wrapper(function_name):
-    current = globals().get(function_name)
-    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
-        return
-
-    database_key = (
-        "ALL_CHAT_DATABASE"
-        if function_name == "get_all_chat_db_conn"
-        else "MAIN_MOVIE_DATABASE"
-    )
-
-    def _wrapped_connection():
-        return _db_get_persistent_connection(database_key, current)
-
-    _wrapped_connection._persistent_retry_wrapper = True
-    _wrapped_connection._database_key = database_key
-    _wrapped_connection._original_connection_function = current
-    globals()[function_name] = _wrapped_connection
-
-
-_install_persistent_db_wrapper("get_all_chat_db_conn")
-_install_persistent_db_wrapper("get_conn")
-
-
-
-#END BOT 1 A SYSTEM CONTINUE IS DOWN
-
-
-
-
-
 # =============================================================
 # AI ORDER — FETCH FILE NAME AND DELIVERY FILES
 # PRIORITY:
@@ -8707,8 +8167,7 @@ def ai_order_fetch_manual_review_delivery_items(order_id):
     finally:
         if cur:
             cur.close()
-        if conn:
-            conn.close()
+        conn.close()
 
     if not row:
         return []
@@ -9172,11 +8631,9 @@ def group_clip_ai_review_get_task(task_id, checker_message):
 
 
 def group_clip_ai_review_update_task(task_id, values):
-    conn = None
+    conn = get_all_chat_db_conn()
     cur = None
     try:
-        db_retry = globals().get("group_clip_get_db_conn_retry")
-        conn = db_retry("private photo task") if callable(db_retry) else get_all_chat_db_conn()
         cur = conn.cursor()
         cur.execute("""
             UPDATE tasks
@@ -10023,12 +9480,13 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         # Keep the original customer photo until a reviewer chooses an outcome.
         # The acknowledgement is text-only; final outcome/order will resend the
         # stored original photo with its new caption, then delete the old photo.
-        ack = photo_system_send_user_photo_replacement(
-            task_id, user_id, photo_id,
-            "<b>Na duba hoton da ka turo kuma na duba duk fina-finan da suke hannuna, "
-            "amma ban gan shi ba.</b>\\n\\n"
-            "<b>Amma kada ka damu. Na aika saƙon zuwa Admin zai duba. "
-            "Ka jira sanarwata kaɗan don Allah. 🙏</b>"
+        ack = bot.send_message(
+            chat_id=user_id,
+            text=(
+                "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
+                "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
+            ),
+            parse_mode="HTML"
         )
         photo_system_update_task(task_id, {
             "ack_message_id": int(ack.message_id),
@@ -10040,103 +9498,6 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
             task_id
         )
 
-    return sent
-
-
-def photo_system_send_user_photo_replacement(task_id, user_id, photo_file_id, caption, parse_mode="HTML"):
-    """
-    Replace this task's customer-facing message safely:
-    send new photo -> persist new ID -> delete this task's old messages.
-    """
-    sent = bot.send_photo(
-        chat_id=int(user_id),
-        photo=photo_file_id,
-        caption=caption,
-        parse_mode=parse_mode
-    )
-    new_id = int(sent.message_id)
-
-    conn = get_all_chat_db_conn()
-    cur = None
-    old_ids = []
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT payload FROM tasks WHERE task_id=%s", (str(task_id),))
-        row = cur.fetchone()
-        old_payload = group_clip_json_dict(row[0] if row else {})
-
-        # Earlier replacement messages plus original media and initial ACK.
-        old_ids.extend(old_payload.get("user_task_message_ids") or [])
-        for key in (
-            "user_photo_message_id",
-            "user_video_message_id",
-            "ack_message_id",
-            "not_found_ack_message_id",
-            "payment_proof_user_message_id",
-            "latest_user_task_message_id",
-        ):
-            value = old_payload.get(key)
-            if value is not None:
-                old_ids.append(value)
-
-        clean_old_ids = []
-        seen = set()
-        for value in old_ids:
-            try:
-                value = int(value)
-            except (TypeError, ValueError):
-                continue
-            if value > 0 and value != new_id and value not in seen:
-                seen.add(value)
-                clean_old_ids.append(value)
-
-        history = []
-        for value in (old_payload.get("user_task_message_ids") or []):
-            try:
-                value = int(value)
-                if value > 0 and value not in history:
-                    history.append(value)
-            except (TypeError, ValueError):
-                continue
-        if new_id not in history:
-            history.append(new_id)
-
-        cur.execute("""
-            UPDATE tasks
-            SET payload=COALESCE(payload,'{}'::jsonb) || %s::jsonb,
-                updated_at=NOW()
-            WHERE task_id=%s
-        """, (json.dumps({
-            "user_task_message_ids": history,
-            "latest_user_task_message_id": new_id,
-            "latest_user_task_message_chat_id": int(user_id),
-            "last_bot1_message_id": new_id,
-            "last_bot1_message_chat_id": int(user_id)
-        }), str(task_id)))
-        if cur.rowcount != 1:
-            raise RuntimeError("PHOTO_REPLACEMENT_TASK_NOT_FOUND")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        logging.exception(
-            "PHOTO REPLACEMENT ID SAVE FAILED task=%s message=%s; old messages retained",
-            task_id, new_id
-        )
-        # Do not delete the old message if the new message ID was not persisted.
-        return sent
-    finally:
-        if cur:
-            cur.close()
-        conn.close()
-
-    for old_id in clean_old_ids:
-        try:
-            bot.delete_message(int(user_id), int(old_id))
-        except Exception:
-            logging.info(
-                "PHOTO OLD TASK MESSAGE ALREADY MISSING/UNDELETABLE task=%s message=%s",
-                task_id, old_id, exc_info=True
-            )
     return sent
 
 
@@ -10156,23 +9517,11 @@ def photo_system_process_completed_task(task_id, payload, result_json):
     payload["image_match_type"] = match_type
     result_type = str(result_json.get("result_type") or "").strip().casefold()
     if match_type == "payment_proof" or result_type == "payment_proof":
-        proof_photo_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
-        proof_caption = (
-            "<b>Na ga ka turo shaidar biyan kuɗi.</b>\\n\\n"
-            "<b>Wannan ba hurumina ba ne. Ka tuntubi Admin don Allah.</b>"
+        photo_system_update_task(
+            task_id,
+            {"bot1_delivered": True, "photo_ignored_payment_proof": True},
+            status="completed"
         )
-        if proof_photo_id:
-            proof_message = photo_system_send_user_photo_replacement(
-                task_id, user_id, proof_photo_id, proof_caption
-            )
-        else:
-            proof_message = bot.send_message(user_id, proof_caption, parse_mode="HTML")
-        photo_system_update_task(task_id, {
-            "payment_proof_user_message_id": int(proof_message.message_id),
-            "ack_message_id": int(proof_message.message_id),
-            "bot1_delivered": True,
-            "photo_ignored_payment_proof": True
-        }, status="completed")
         return
     raw_title = (
         result_json.get("movie_title")
@@ -10284,16 +9633,6 @@ def photo_system_process_completed_task(task_id, payload, result_json):
         user_id, order_id, amount, movie_title, int(movie_year or 0),
         payment_url, payload=payload, selected_items=selected_items
     )
-    photo_system_update_task(task_id, {
-        "order_message_chat_id": int(user_id),
-        "order_message_id": int(payment_message.message_id),
-        "last_bot1_message_chat_id": int(user_id),
-        "last_bot1_message_id": int(payment_message.message_id),
-        "user_task_message_ids": list(dict.fromkeys(
-            [int(x) for x in (payload.get("user_task_message_ids") or []) if str(x).isdigit()]
-            + [int(payment_message.message_id)]
-        ))
-    }, status="completed")
     group_clip_delete_user_submission(payload)
     group_clip_update_payload = {
         "bot1_delivered": True,
@@ -10401,9 +9740,6 @@ def photo_system_create_task(
             getattr(user, "language_code", None)
         ))
         conn.commit()
-        _wake_result_worker = globals().get("group_clip_wake_result_worker")
-        if callable(_wake_result_worker):
-            _wake_result_worker(task_id)
         return task_id, payload
     except Exception:
         conn.rollback()
@@ -10629,8 +9965,6 @@ def photo_system_yes_callback(call):
         entry["processing"] = True
     message = entry["message"]
     copied = None
-    waiting = None
-    task_saved = False
     try:
         # First relay the confirmed private photo into Clip, matching the
         # established private-video pipeline. Bot2 will download this copy.
@@ -10659,7 +9993,6 @@ def photo_system_yes_callback(call):
             source_chat_id=int(CLIP_CHANNEL_VIDEO),
             source_message_id=int(copied.message_id)
         )
-        task_saved = True
         payload["task_id"] = task_id
         photo_system_update_task(task_id, {
             "media_type": "image",
@@ -10678,40 +10011,16 @@ def photo_system_yes_callback(call):
         bot.answer_callback_query(call.id, "An karɓi hoton. AI na bincikawa.")
     except Exception:
         logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
-        if copied is not None and not task_saved:
+        if copied is not None:
             try:
                 bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(copied.message_id))
             except Exception:
                 logging.exception("PHOTO CONFIRM FAILURE CLIP COPY CLEANUP FAILED")
-        try:
-            failure_text = (
-                "An karɓi hotonka amma an samu tangarda yayin ci gaba da aikin. "
-                "Kada ka sake turawa yanzu; za mu duba matsalar."
-                if task_saved else
-                "An samu tangardar na’ura wajen karɓar hotonka. "
-                "Don Allah ka sake gwadawa anjima kaɗan."
-            )
-            bot.edit_message_text(
-                failure_text,
-                chat_id=entry["prompt_chat_id"],
-                message_id=entry["prompt_message_id"],
-                reply_markup=None
-            )
-        except Exception:
-            logging.exception("PHOTO TASK FAILURE USER NOTICE FAILED")
-            try:
-                bot.send_message(
-                    int(message.chat.id),
-                    "An samu tangardar na’ura wajen karɓar hotonka. "
-                    "Don Allah ka sake gwadawa anjima kaɗan."
-                )
-            except Exception:
-                logging.exception("PHOTO TASK FAILURE FALLBACK NOTICE FAILED")
         with _PHOTO_CONFIRM_LOCK:
             failed_entry = _PHOTO_CONFIRMATIONS.get(entry_key)
             if failed_entry:
                 failed_entry["processing"] = False
-        bot.answer_callback_query(call.id, "An kasa karɓar hoton. Ka sake gwadawa anjima.", show_alert=True)
+        bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_other:")))
@@ -11216,267 +10525,18 @@ photo_system_start_timeout_worker()
 #END
 
 
+
+
+
+
+
+
+
+
+
+
+# END BOT 1 VIDEO & PHOTO RECEIVER
 # ============================================================
-# DATABASE CONNECTION ISOLATION + SAFE RECOVERY
-# - get_conn() and get_all_chat_db_conn() MUST NEVER share a connection.
-# - Each function has its own thread-local persistent connection.
-# - A failed SQL statement rolls back its aborted transaction.
-# - Broken connections are discarded and reconnected on next request.
-# - Connection attempts are limited to 3.
-# - Repeated identical admin notices are rate-limited.
-# ============================================================
-
-try:
-    import time as _db_retry_time
-    import threading as _db_retry_threading
-except Exception:
-    pass
-
-_DB_RETRY_LOCAL = globals().setdefault(
-    "_DB_RETRY_LOCAL",
-    _db_retry_threading.local()
-)
-_DB_NOTICE_LOCK = globals().setdefault(
-    "_DB_NOTICE_LOCK",
-    _db_retry_threading.Lock()
-)
-_DB_NOTICE_LAST = globals().setdefault("_DB_NOTICE_LAST", {})
-_DB_NOTICE_COOLDOWN = 600  # one identical notice per database per 10 minutes
-
-
-def _db_error_reason(exc):
-    """Return a short, useful diagnosis without hiding the original error."""
-    name = type(exc).__name__
-    message = str(exc)
-    low = message.casefold()
-
-    if "infailedsqltransaction" in name.casefold() or "current transaction is aborted" in low:
-        return (
-            "Transaction ya lalace bayan SQL error. An yi ROLLBACK domin "
-            "query na gaba ya samu damar aiki."
-        )
-    if "does not exist" in low and ("relation" in low or "table" in low):
-        return (
-            "Table bai wanzu a database/schema da wannan connection yake gani ba. "
-            "A duba database URL da schema; ba a ƙirƙiri table marar tabbas kai tsaye ba."
-        )
-    if "column" in low and "does not exist" in low:
-        return (
-            "Column bai wanzu a table ɗin da query yake amfani da shi ba. "
-            "A duba migration/schema na wannan database."
-        )
-    if any(token in name.casefold() for token in ("operationalerror", "interfaceerror")):
-        return (
-            "Connection ya samu matsala ko ya yanke. An cire tsohon connection; "
-            "za a sake haɗuwa a sabon kira."
-        )
-    return "An samu SQL/database error. An yi rollback domin kada transaction ya ci gaba da zama aborted."
-
-
-def _db_retry_admin_notice(message, database_key="database", dedupe_key=None):
-    """Log every failure, but rate-limit repeated Telegram notices."""
-    try:
-        _db_logger = globals().get("logging")
-        if _db_logger:
-            _db_logger.error(
-                "DATABASE ERROR [%s] | %s",
-                database_key,
-                str(message)[:1600]
-            )
-
-        signature = str(dedupe_key or message).strip().casefold()
-        now = _db_retry_time.monotonic()
-        notice_key = (str(database_key), signature)
-
-        with _DB_NOTICE_LOCK:
-            previous = _DB_NOTICE_LAST.get(notice_key, 0)
-            if now - previous < _DB_NOTICE_COOLDOWN:
-                return
-            _DB_NOTICE_LAST[notice_key] = now
-
-        _db_bot = globals().get("bot")
-        _db_admin = globals().get("ADMIN_ID")
-        if _db_bot and _db_admin:
-            _db_bot.send_message(
-                int(_db_admin),
-                "🔴 DATABASE ERROR\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Database: {database_key}\n"
-                f"{str(message)[:2200]}\n"
-                "An rage maimaita wannan debug iri ɗaya na minti 10."
-            )
-    except Exception:
-        pass
-
-
-class _PersistentDBCursor:
-    def __init__(self, raw, owner):
-        self._raw = raw
-        self._owner = owner
-
-    def _handle_sql_error(self, exc, operation):
-        reason = _db_error_reason(exc)
-        self._owner.rollback_after_error(exc)
-        _db_retry_admin_notice(
-            f"{operation}: {type(exc).__name__}: {exc}\n"
-            f"Dalili/gyara: {reason}",
-            database_key=self._owner.database_key,
-            dedupe_key=f"{type(exc).__name__}:{str(exc)[:500]}"
-        )
-
-    def execute(self, *args, **kwargs):
-        try:
-            return self._raw.execute(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL execution error")
-            raise
-
-    def executemany(self, *args, **kwargs):
-        try:
-            return self._raw.executemany(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL batch error")
-            raise
-
-    def callproc(self, *args, **kwargs):
-        try:
-            return self._raw.callproc(*args, **kwargs)
-        except Exception as exc:
-            self._handle_sql_error(exc, "SQL procedure error")
-            raise
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-
-class _PersistentDBConnection:
-    def __init__(self, raw, database_key):
-        self._raw = raw
-        self.database_key = str(database_key)
-
-    def cursor(self, *args, **kwargs):
-        return _PersistentDBCursor(
-            self._raw.cursor(*args, **kwargs),
-            self
-        )
-
-    def close(self):
-        # Existing application code calls close() after each operation.
-        # Keep this thread-local connection available for reuse.
-        return None
-
-    def rollback_after_error(self, exc):
-        try:
-            self._raw.rollback()
-        except Exception:
-            self.invalidate()
-            return
-
-        # Connection-level failures require a fresh connection next time.
-        error_name = type(exc).__name__.casefold()
-        if any(token in error_name for token in ("operationalerror", "interfaceerror")):
-            self.invalidate()
-
-    def invalidate(self):
-        try:
-            self._raw.close()
-        except Exception:
-            pass
-
-        connections = getattr(_DB_RETRY_LOCAL, "connections", {})
-        if connections.get(self.database_key) is self:
-            connections.pop(self.database_key, None)
-        _DB_RETRY_LOCAL.connections = connections
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-
-def _db_get_persistent_connection(database_key, original_connect):
-    # Separate cache entries are essential:
-    # get_conn = MAIN MOVIE DATABASE (items/series)
-    # get_all_chat_db_conn = ALL CHAT DATABASE (customers/tasks/orders)
-    connections = getattr(_DB_RETRY_LOCAL, "connections", None)
-    if connections is None:
-        connections = {}
-        _DB_RETRY_LOCAL.connections = connections
-
-    cached = connections.get(database_key)
-    if cached is not None:
-        try:
-            if not getattr(cached._raw, "closed", 0):
-                return cached
-        except Exception:
-            pass
-        try:
-            cached.invalidate()
-        except Exception:
-            pass
-        connections.pop(database_key, None)
-
-    last_error = None
-    for attempt in range(1, 4):
-        try:
-            raw = original_connect()
-            wrapped = _PersistentDBConnection(raw, database_key)
-            connections[database_key] = wrapped
-            return wrapped
-        except Exception as exc:
-            last_error = exc
-            if attempt < 3:
-                _db_retry_time.sleep(4)
-
-    _db_retry_admin_notice(
-        "Connection ya kasa bayan ƙoƙari 3 (tazarar daƙiƙa 4). "
-        f"{type(last_error).__name__}: {last_error}\n"
-        "Za a sake gwadawa ne idan wani sabon aiki ya nemi connection.",
-        database_key=database_key,
-        dedupe_key="connection_failed_after_3_attempts"
-    )
-    raise last_error
-
-
-def _install_persistent_db_wrapper(function_name):
-    current = globals().get(function_name)
-    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
-        return
-
-    database_key = (
-        "ALL_CHAT_DATABASE"
-        if function_name == "get_all_chat_db_conn"
-        else "MAIN_MOVIE_DATABASE"
-    )
-
-    def _wrapped_connection():
-        return _db_get_persistent_connection(database_key, current)
-
-    _wrapped_connection._persistent_retry_wrapper = True
-    _wrapped_connection._database_key = database_key
-    _wrapped_connection._original_connection_function = current
-    globals()[function_name] = _wrapped_connection
-
-
-_install_persistent_db_wrapper("get_all_chat_db_conn")
-_install_persistent_db_wrapper("get_conn")
-
-
-
-
-#END
-
-#END ALL A&B SYSTEM HERE
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 import time
@@ -12542,7 +11602,7 @@ def handle_send_posters_command(message):
                 try:
                     bot.edit_message_text(
                         f"🚀 **Ana Turawa User Posters...**\n\n"
-                        f"?? **Target User:** `{target_user_id}`\n"
+                        f"👤 **Target User:** `{target_user_id}`\n"
                         f"📸 **An Tura:** `{sent_count}`\n"
                         f"⏭ **An Yi Skip (In Memory):** `{skipped_count}`\n"
                         f"📊 **Binciken DB:** `{index}/{total_found}`",
@@ -14346,7 +13406,7 @@ Balance: ₦{balance}
 Yi hakuri baka da kudi a wallet din ka
 
 💰 {name} Wallet
-?? Wallet ID: <code>{uid}</code>
+🆔 Wallet ID: <code>{uid}</code>
 
 Balance: ₦0
 """
@@ -18536,7 +17596,7 @@ def admin_gift_start(c):
     bot.answer_callback_query(c.id)
     bot.send_message(
         c.from_user.id,
-        "?? Turo <b>USER ID</b> wanda za a bawa kyauta:",
+        "👤 Turo <b>USER ID</b> wanda za a bawa kyauta:",
         parse_mode="HTML"
     )
 
