@@ -105,6 +105,143 @@ def get_all_chat_db_conn():
 # ============================================================
 
 
+
+
+# ==========================================
+# ENSURE MOVIES_NAME TABLE
+# AUTO CREATE + AUTO MIGRATION
+# ==========================================
+
+def ensure_movies_name_table():
+    conn = None
+    cur = None
+
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+
+        # 1. CREATE TABLE IF NOT EXISTS
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS movies_name (
+                id BIGSERIAL PRIMARY KEY,
+                group_key TEXT UNIQUE NOT NULL,
+                original_title TEXT,
+                release_year INTEGER,
+                lead_actors TEXT
+            )
+        """)
+
+        # 2. ENSURE ALL COLUMNS EXIST
+        cur.execute("""
+            ALTER TABLE movies_name
+            ADD COLUMN IF NOT EXISTS group_key TEXT
+        """)
+
+        cur.execute("""
+            ALTER TABLE movies_name
+            ADD COLUMN IF NOT EXISTS original_title TEXT
+        """)
+
+        cur.execute("""
+            ALTER TABLE movies_name
+            ADD COLUMN IF NOT EXISTS release_year INTEGER
+        """)
+
+        cur.execute("""
+            ALTER TABLE movies_name
+            ADD COLUMN IF NOT EXISTS lead_actors TEXT
+        """)
+
+        # 3. FIX EMPTY GROUP KEYS IN OLD RECORDS
+        # Legacy values are temporary and unique per row.
+        cur.execute("""
+            UPDATE movies_name
+            SET group_key = 'LEGACY_' || id::TEXT
+            WHERE group_key IS NULL OR TRIM(group_key) = ''
+        """)
+
+        # 4. FIX DUPLICATE GROUP KEYS
+        cur.execute("""
+            WITH duplicates AS (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY group_key
+                           ORDER BY id
+                       ) AS rn
+                FROM movies_name
+            )
+            UPDATE movies_name AS m
+            SET group_key = 'LEGACY_' || m.id::TEXT
+            FROM duplicates AS d
+            WHERE m.id = d.id
+              AND d.rn > 1
+        """)
+
+        # 5. ENSURE UNIQUE + NOT NULL
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_movies_name_group_key_unique
+            ON movies_name(group_key)
+        """)
+
+        cur.execute("""
+            ALTER TABLE movies_name
+            ALTER COLUMN group_key SET NOT NULL
+        """)
+
+        conn.commit()
+
+        print("✅ MOVIES_NAME TABLE VERIFIED SUCCESSFULLY")
+
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                "✅ MOVIES_NAME DATABASE FIX SUCCESSFUL\n"
+                "All required columns have been verified."
+            )
+        except Exception:
+            pass
+
+    except Exception as e:
+
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+        print("❌ MOVIES_NAME TABLE MIGRATION ERROR:", e)
+
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"❌ MOVIES_NAME TABLE AUTO FIX ERROR:\n{e}"
+            )
+        except Exception:
+            pass
+
+    finally:
+        if cur:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ==========================================
+# RUN AUTOMATICALLY WHEN BOT STARTS
+# ==========================================
+ensure_movies_name_table()
+
+
+
+
 # =============================
 # ENSURE BOT_ORDER_ITEMS TABLE STRUCTURE
 # =============================
@@ -196,10 +333,7 @@ def ensure_bot_order_items_table():
 
 
 # =============================
-# RUN MIGRATION ONCE AT STARTUP
-# =============================
 
-ensure_bot_order_items_table()
 
 
 # =============================
@@ -285,7 +419,10 @@ def ensure_bot_order_table():
 
 ensure_bot_order_table()
 
+# RUN MIGRATION ONCE AT STARTUP
+# =============================
 
+ensure_bot_order_items_table()
 
 
 #=== Farko
@@ -849,16 +986,52 @@ ON customers(last_interaction_at)
 """)
 
 
+
+
+
 # ================= MOVIES NAME TABLE =================
 
 chat_cur.execute("""
 CREATE TABLE IF NOT EXISTS movies_name (
     id BIGSERIAL PRIMARY KEY,
-    group_key TEXT UNIQUE NOT NULL,
+    group_key TEXT UNIQUE,
     original_title TEXT,
     release_year INTEGER,
     lead_actors TEXT
 )
+""")
+
+# Ensure all required columns exist even if the table
+# was previously created with an incomplete structure.
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS id BIGSERIAL
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS group_key TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS original_title TEXT
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS release_year INTEGER
+""")
+
+chat_cur.execute("""
+ALTER TABLE movies_name
+ADD COLUMN IF NOT EXISTS lead_actors TEXT
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_name_group_key
+ON movies_name (group_key)
 """)
 
 
@@ -12490,7 +12663,7 @@ def vip_group_info(call):
 Ba tare da sake biyan wani ƙarin kuɗi ba.
 ━━━━━━━━━━━━━━━━━━
 ?? <b>VIP SUBSCRIPTION</b>
-👇👇👇👇👇👇👇
+👇👇👇??👇👇👇
 """
 
     kb = InlineKeyboardMarkup()
