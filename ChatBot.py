@@ -4249,8 +4249,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -8296,48 +8294,132 @@ def ai_order_send_payment_notification(
 
 
 # ============================================================
-# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
-# Connection is opened lazily, reused by the same thread, and replaced only
-# when closed/invalid. Three connection attempts are made, 4s apart; then debug is sent and the error is raised.
+# DATABASE CONNECTION ISOLATION + SAFE RECOVERY
+# - get_conn() and get_all_chat_db_conn() MUST NEVER share a connection.
+# - Each function has its own thread-local persistent connection.
+# - A failed SQL statement rolls back its aborted transaction.
+# - Broken connections are discarded and reconnected on next request.
+# - Connection attempts are limited to 3.
+# - Repeated identical admin notices are rate-limited.
 # ============================================================
+
 try:
     import time as _db_retry_time
     import threading as _db_retry_threading
 except Exception:
     pass
 
-_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+_DB_RETRY_LOCAL = globals().setdefault(
+    "_DB_RETRY_LOCAL",
+    _db_retry_threading.local()
+)
+_DB_NOTICE_LOCK = globals().setdefault(
+    "_DB_NOTICE_LOCK",
+    _db_retry_threading.Lock()
+)
+_DB_NOTICE_LAST = globals().setdefault("_DB_NOTICE_LAST", {})
+_DB_NOTICE_COOLDOWN = 600  # one identical notice per database per 10 minutes
+
+
+def _db_error_reason(exc):
+    """Return a short, useful diagnosis without hiding the original error."""
+    name = type(exc).__name__
+    message = str(exc)
+    low = message.casefold()
+
+    if "infailedsqltransaction" in name.casefold() or "current transaction is aborted" in low:
+        return (
+            "Transaction ya lalace bayan SQL error. An yi ROLLBACK domin "
+            "query na gaba ya samu damar aiki."
+        )
+    if "does not exist" in low and ("relation" in low or "table" in low):
+        return (
+            "Table bai wanzu a database/schema da wannan connection yake gani ba. "
+            "A duba database URL da schema; ba a ƙirƙiri table marar tabbas kai tsaye ba."
+        )
+    if "column" in low and "does not exist" in low:
+        return (
+            "Column bai wanzu a table ɗin da query yake amfani da shi ba. "
+            "A duba migration/schema na wannan database."
+        )
+    if any(token in name.casefold() for token in ("operationalerror", "interfaceerror")):
+        return (
+            "Connection ya samu matsala ko ya yanke. An cire tsohon connection; "
+            "za a sake haɗuwa a sabon kira."
+        )
+    return "An samu SQL/database error. An yi rollback domin kada transaction ya ci gaba da zama aborted."
+
+
+def _db_retry_admin_notice(message, database_key="database", dedupe_key=None):
+    """Log every failure, but rate-limit repeated Telegram notices."""
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error(
+                "DATABASE ERROR [%s] | %s",
+                database_key,
+                str(message)[:1600]
+            )
+
+        signature = str(dedupe_key or message).strip().casefold()
+        now = _db_retry_time.monotonic()
+        notice_key = (str(database_key), signature)
+
+        with _DB_NOTICE_LOCK:
+            previous = _DB_NOTICE_LAST.get(notice_key, 0)
+            if now - previous < _DB_NOTICE_COOLDOWN:
+                return
+            _DB_NOTICE_LAST[notice_key] = now
+
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(
+                int(_db_admin),
+                "🔴 DATABASE ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Database: {database_key}\n"
+                f"{str(message)[:2200]}\n"
+                "An rage maimaita wannan debug iri ɗaya na minti 10."
+            )
+    except Exception:
+        pass
 
 
 class _PersistentDBCursor:
-    def __init__(self, raw):
+    def __init__(self, raw, owner):
         self._raw = raw
+        self._owner = owner
+
+    def _handle_sql_error(self, exc, operation):
+        reason = _db_error_reason(exc)
+        self._owner.rollback_after_error(exc)
+        _db_retry_admin_notice(
+            f"{operation}: {type(exc).__name__}: {exc}\n"
+            f"Dalili/gyara: {reason}",
+            database_key=self._owner.database_key,
+            dedupe_key=f"{type(exc).__name__}:{str(exc)[:500]}"
+        )
 
     def execute(self, *args, **kwargs):
         try:
             return self._raw.execute(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL execution error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL execution error")
             raise
 
     def executemany(self, *args, **kwargs):
         try:
             return self._raw.executemany(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL batch error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL batch error")
             raise
 
     def callproc(self, *args, **kwargs):
         try:
             return self._raw.callproc(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL procedure error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL procedure error")
             raise
 
     def __getattr__(self, name):
@@ -8345,15 +8427,32 @@ class _PersistentDBCursor:
 
 
 class _PersistentDBConnection:
-    def __init__(self, raw):
+    def __init__(self, raw, database_key):
         self._raw = raw
+        self.database_key = str(database_key)
 
     def cursor(self, *args, **kwargs):
-        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+        return _PersistentDBCursor(
+            self._raw.cursor(*args, **kwargs),
+            self
+        )
 
     def close(self):
-        # Keep the thread's connection alive for reuse.
+        # Existing application code calls close() after each operation.
+        # Keep this thread-local connection available for reuse.
         return None
+
+    def rollback_after_error(self, exc):
+        try:
+            self._raw.rollback()
+        except Exception:
+            self.invalidate()
+            return
+
+        # Connection-level failures require a fresh connection next time.
+        error_name = type(exc).__name__.casefold()
+        if any(token in error_name for token in ("operationalerror", "interfaceerror")):
+            self.invalidate()
 
     def invalidate(self):
         try:
@@ -8361,29 +8460,25 @@ class _PersistentDBConnection:
         except Exception:
             pass
 
+        connections = getattr(_DB_RETRY_LOCAL, "connections", {})
+        if connections.get(self.database_key) is self:
+            connections.pop(self.database_key, None)
+        _DB_RETRY_LOCAL.connections = connections
+
     def __getattr__(self, name):
         return getattr(self._raw, name)
 
 
-def _db_retry_admin_notice(message):
-    try:
-        _db_logger = globals().get("logging")
-        if _db_logger:
-            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
-        _db_bot = globals().get("bot")
-        _db_admin = globals().get("ADMIN_ID")
-        if _db_bot and _db_admin:
-            _db_bot.send_message(int(_db_admin),
-                "🔴 DATABASE CONNECTION ERROR\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"{str(message)[:2500]}\n"
-                "An yi ƙoƙarin haɗawa sau 3; tazarar kowanne ƙoƙari daƙiƙa 4.")
-    except Exception:
-        pass
+def _db_get_persistent_connection(database_key, original_connect):
+    # Separate cache entries are essential:
+    # get_conn = MAIN MOVIE DATABASE (items/series)
+    # get_all_chat_db_conn = ALL CHAT DATABASE (customers/tasks/orders)
+    connections = getattr(_DB_RETRY_LOCAL, "connections", None)
+    if connections is None:
+        connections = {}
+        _DB_RETRY_LOCAL.connections = connections
 
-
-def _db_get_persistent_connection(_original_connect):
-    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    cached = connections.get(database_key)
     if cached is not None:
         try:
             if not getattr(cached._raw, "closed", 0):
@@ -8394,25 +8489,26 @@ def _db_get_persistent_connection(_original_connect):
             cached.invalidate()
         except Exception:
             pass
-        _DB_RETRY_LOCAL.connection = None
+        connections.pop(database_key, None)
 
     last_error = None
     for attempt in range(1, 4):
         try:
-            raw = _original_connect()
-            wrapped = _PersistentDBConnection(raw)
-            _DB_RETRY_LOCAL.connection = wrapped
+            raw = original_connect()
+            wrapped = _PersistentDBConnection(raw, database_key)
+            connections[database_key] = wrapped
             return wrapped
         except Exception as exc:
             last_error = exc
             if attempt < 3:
                 _db_retry_time.sleep(4)
 
-    # Stop after round 3 and send one debug notification, rather than retrying
-    # indefinitely or generating hundreds of repeated notices.
     _db_retry_admin_notice(
-        f"DB connection failed after 3 attempts (4 seconds between attempts). "
-        f"{type(last_error).__name__}: {last_error}"
+        "Connection ya kasa bayan ƙoƙari 3 (tazarar daƙiƙa 4). "
+        f"{type(last_error).__name__}: {last_error}\n"
+        "Za a sake gwadawa ne idan wani sabon aiki ya nemi connection.",
+        database_key=database_key,
+        dedupe_key="connection_failed_after_3_attempts"
     )
     raise last_error
 
@@ -8421,14 +8517,25 @@ def _install_persistent_db_wrapper(function_name):
     current = globals().get(function_name)
     if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
         return
+
+    database_key = (
+        "ALL_CHAT_DATABASE"
+        if function_name == "get_all_chat_db_conn"
+        else "MAIN_MOVIE_DATABASE"
+    )
+
     def _wrapped_connection():
-        return _db_get_persistent_connection(current)
+        return _db_get_persistent_connection(database_key, current)
+
     _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._database_key = database_key
     _wrapped_connection._original_connection_function = current
     globals()[function_name] = _wrapped_connection
 
+
 _install_persistent_db_wrapper("get_all_chat_db_conn")
 _install_persistent_db_wrapper("get_conn")
+
 
 
 #END BOT 1 A SYSTEM CONTINUE IS DOWN
@@ -10957,48 +11064,132 @@ photo_system_start_timeout_worker()
 
 
 # ============================================================
-# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
-# Connection is opened lazily, reused by the same thread, and replaced only
-# when closed/invalid. Three connection attempts are made, 4s apart; then debug is sent and the error is raised.
+# DATABASE CONNECTION ISOLATION + SAFE RECOVERY
+# - get_conn() and get_all_chat_db_conn() MUST NEVER share a connection.
+# - Each function has its own thread-local persistent connection.
+# - A failed SQL statement rolls back its aborted transaction.
+# - Broken connections are discarded and reconnected on next request.
+# - Connection attempts are limited to 3.
+# - Repeated identical admin notices are rate-limited.
 # ============================================================
+
 try:
     import time as _db_retry_time
     import threading as _db_retry_threading
 except Exception:
     pass
 
-_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+_DB_RETRY_LOCAL = globals().setdefault(
+    "_DB_RETRY_LOCAL",
+    _db_retry_threading.local()
+)
+_DB_NOTICE_LOCK = globals().setdefault(
+    "_DB_NOTICE_LOCK",
+    _db_retry_threading.Lock()
+)
+_DB_NOTICE_LAST = globals().setdefault("_DB_NOTICE_LAST", {})
+_DB_NOTICE_COOLDOWN = 600  # one identical notice per database per 10 minutes
+
+
+def _db_error_reason(exc):
+    """Return a short, useful diagnosis without hiding the original error."""
+    name = type(exc).__name__
+    message = str(exc)
+    low = message.casefold()
+
+    if "infailedsqltransaction" in name.casefold() or "current transaction is aborted" in low:
+        return (
+            "Transaction ya lalace bayan SQL error. An yi ROLLBACK domin "
+            "query na gaba ya samu damar aiki."
+        )
+    if "does not exist" in low and ("relation" in low or "table" in low):
+        return (
+            "Table bai wanzu a database/schema da wannan connection yake gani ba. "
+            "A duba database URL da schema; ba a ƙirƙiri table marar tabbas kai tsaye ba."
+        )
+    if "column" in low and "does not exist" in low:
+        return (
+            "Column bai wanzu a table ɗin da query yake amfani da shi ba. "
+            "A duba migration/schema na wannan database."
+        )
+    if any(token in name.casefold() for token in ("operationalerror", "interfaceerror")):
+        return (
+            "Connection ya samu matsala ko ya yanke. An cire tsohon connection; "
+            "za a sake haɗuwa a sabon kira."
+        )
+    return "An samu SQL/database error. An yi rollback domin kada transaction ya ci gaba da zama aborted."
+
+
+def _db_retry_admin_notice(message, database_key="database", dedupe_key=None):
+    """Log every failure, but rate-limit repeated Telegram notices."""
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error(
+                "DATABASE ERROR [%s] | %s",
+                database_key,
+                str(message)[:1600]
+            )
+
+        signature = str(dedupe_key or message).strip().casefold()
+        now = _db_retry_time.monotonic()
+        notice_key = (str(database_key), signature)
+
+        with _DB_NOTICE_LOCK:
+            previous = _DB_NOTICE_LAST.get(notice_key, 0)
+            if now - previous < _DB_NOTICE_COOLDOWN:
+                return
+            _DB_NOTICE_LAST[notice_key] = now
+
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(
+                int(_db_admin),
+                "🔴 DATABASE ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Database: {database_key}\n"
+                f"{str(message)[:2200]}\n"
+                "An rage maimaita wannan debug iri ɗaya na minti 10."
+            )
+    except Exception:
+        pass
 
 
 class _PersistentDBCursor:
-    def __init__(self, raw):
+    def __init__(self, raw, owner):
         self._raw = raw
+        self._owner = owner
+
+    def _handle_sql_error(self, exc, operation):
+        reason = _db_error_reason(exc)
+        self._owner.rollback_after_error(exc)
+        _db_retry_admin_notice(
+            f"{operation}: {type(exc).__name__}: {exc}\n"
+            f"Dalili/gyara: {reason}",
+            database_key=self._owner.database_key,
+            dedupe_key=f"{type(exc).__name__}:{str(exc)[:500]}"
+        )
 
     def execute(self, *args, **kwargs):
         try:
             return self._raw.execute(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL execution error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL execution error")
             raise
 
     def executemany(self, *args, **kwargs):
         try:
             return self._raw.executemany(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL batch error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL batch error")
             raise
 
     def callproc(self, *args, **kwargs):
         try:
             return self._raw.callproc(*args, **kwargs)
         except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL procedure error: {type(exc).__name__}: {exc}"
-            )
+            self._handle_sql_error(exc, "SQL procedure error")
             raise
 
     def __getattr__(self, name):
@@ -11006,15 +11197,32 @@ class _PersistentDBCursor:
 
 
 class _PersistentDBConnection:
-    def __init__(self, raw):
+    def __init__(self, raw, database_key):
         self._raw = raw
+        self.database_key = str(database_key)
 
     def cursor(self, *args, **kwargs):
-        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+        return _PersistentDBCursor(
+            self._raw.cursor(*args, **kwargs),
+            self
+        )
 
     def close(self):
-        # Keep the thread's connection alive for reuse.
+        # Existing application code calls close() after each operation.
+        # Keep this thread-local connection available for reuse.
         return None
+
+    def rollback_after_error(self, exc):
+        try:
+            self._raw.rollback()
+        except Exception:
+            self.invalidate()
+            return
+
+        # Connection-level failures require a fresh connection next time.
+        error_name = type(exc).__name__.casefold()
+        if any(token in error_name for token in ("operationalerror", "interfaceerror")):
+            self.invalidate()
 
     def invalidate(self):
         try:
@@ -11022,29 +11230,25 @@ class _PersistentDBConnection:
         except Exception:
             pass
 
+        connections = getattr(_DB_RETRY_LOCAL, "connections", {})
+        if connections.get(self.database_key) is self:
+            connections.pop(self.database_key, None)
+        _DB_RETRY_LOCAL.connections = connections
+
     def __getattr__(self, name):
         return getattr(self._raw, name)
 
 
-def _db_retry_admin_notice(message):
-    try:
-        _db_logger = globals().get("logging")
-        if _db_logger:
-            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
-        _db_bot = globals().get("bot")
-        _db_admin = globals().get("ADMIN_ID")
-        if _db_bot and _db_admin:
-            _db_bot.send_message(int(_db_admin),
-                "🔴 DATABASE CONNECTION ERROR\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"{str(message)[:2500]}\n"
-                "An yi ƙoƙarin haɗawa sau 3; tazarar kowanne ƙoƙari daƙiƙa 4.")
-    except Exception:
-        pass
+def _db_get_persistent_connection(database_key, original_connect):
+    # Separate cache entries are essential:
+    # get_conn = MAIN MOVIE DATABASE (items/series)
+    # get_all_chat_db_conn = ALL CHAT DATABASE (customers/tasks/orders)
+    connections = getattr(_DB_RETRY_LOCAL, "connections", None)
+    if connections is None:
+        connections = {}
+        _DB_RETRY_LOCAL.connections = connections
 
-
-def _db_get_persistent_connection(_original_connect):
-    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    cached = connections.get(database_key)
     if cached is not None:
         try:
             if not getattr(cached._raw, "closed", 0):
@@ -11055,25 +11259,26 @@ def _db_get_persistent_connection(_original_connect):
             cached.invalidate()
         except Exception:
             pass
-        _DB_RETRY_LOCAL.connection = None
+        connections.pop(database_key, None)
 
     last_error = None
     for attempt in range(1, 4):
         try:
-            raw = _original_connect()
-            wrapped = _PersistentDBConnection(raw)
-            _DB_RETRY_LOCAL.connection = wrapped
+            raw = original_connect()
+            wrapped = _PersistentDBConnection(raw, database_key)
+            connections[database_key] = wrapped
             return wrapped
         except Exception as exc:
             last_error = exc
             if attempt < 3:
                 _db_retry_time.sleep(4)
 
-    # Stop after round 3 and send one debug notification, rather than retrying
-    # indefinitely or generating hundreds of repeated notices.
     _db_retry_admin_notice(
-        f"DB connection failed after 3 attempts (4 seconds between attempts). "
-        f"{type(last_error).__name__}: {last_error}"
+        "Connection ya kasa bayan ƙoƙari 3 (tazarar daƙiƙa 4). "
+        f"{type(last_error).__name__}: {last_error}\n"
+        "Za a sake gwadawa ne idan wani sabon aiki ya nemi connection.",
+        database_key=database_key,
+        dedupe_key="connection_failed_after_3_attempts"
     )
     raise last_error
 
@@ -11082,16 +11287,31 @@ def _install_persistent_db_wrapper(function_name):
     current = globals().get(function_name)
     if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
         return
+
+    database_key = (
+        "ALL_CHAT_DATABASE"
+        if function_name == "get_all_chat_db_conn"
+        else "MAIN_MOVIE_DATABASE"
+    )
+
     def _wrapped_connection():
-        return _db_get_persistent_connection(current)
+        return _db_get_persistent_connection(database_key, current)
+
     _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._database_key = database_key
     _wrapped_connection._original_connection_function = current
     globals()[function_name] = _wrapped_connection
+
 
 _install_persistent_db_wrapper("get_all_chat_db_conn")
 _install_persistent_db_wrapper("get_conn")
 
+
+
 #END ALL A&B SYSTEM HERE
+
+
+
 
 
 
