@@ -4252,8 +4252,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -6837,8 +6835,10 @@ def group_clip_check_completed_tasks():
 
 
 def group_clip_result_worker():
-    logging.info("AIFIMS RESULT WORKER STARTED — IDLE SLEEP ENABLED")
+    logging.info("AIFIMS RESULT WORKER STARTED — IDLE POLLING ENABLED")
     group_clip_debug("AIfims result worker ya fara aiki")
+    idle_since = None
+
     while True:
         # Clear first, then inspect the DB. This ordering prevents a newly
         # committed task's wake-up signal from being lost between the check
@@ -6854,25 +6854,38 @@ def group_clip_result_worker():
             continue
 
         if active_work:
-            # Bot 2 may still be processing a pending task. Keep checking until
-            # it becomes completed/delivered, as before.
+            # Any active task resets the idle grace timer. Continue polling
+            # while Bot 2 may still be processing pending/processing tasks.
+            idle_since = None
             _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
-        else:
-            logging.info(
-                "AIFIMS RESULT WORKER IDLE — NO PENDING/PROCESSING/COMPLETED TASKS; "
-                "WAITING 10 MINUTES BEFORE DEEP SLEEP"
-            )
-            # Keep a 10-minute grace window before deep sleep. A newly committed
-            # task wakes the worker immediately; otherwise it checks the DB again
-            # after the grace period before entering the indefinite event wait.
-            woke_for_new_task = _CLIP_RESULT_WAKE_EVENT.wait(600)
-            if woke_for_new_task:
-                logging.info("AIFIMS RESULT WORKER WOKE DURING 10-MINUTE GRACE WINDOW")
-                continue
+            continue
 
-            # No task arrived during the grace window. Loop once more to confirm
-            # the DB is still empty, then enter deep sleep until a new task is committed.
-            logging.info("AIFIMS RESULT WORKER GRACE WINDOW EXPIRED — RECHECKING DATABASE")
+        # No active task: keep checking the DB at the normal interval for
+        # ten full minutes. Do not sleep for the whole grace period.
+        now = time.monotonic()
+        if idle_since is None:
+            idle_since = now
+            logging.info(
+                "AIFIMS RESULT WORKER IDLE — CONTINUING DB POLLING FOR 10 MINUTES"
+            )
+
+        idle_elapsed = now - idle_since
+        remaining_grace = 600 - idle_elapsed
+
+        if remaining_grace > 0:
+            _CLIP_RESULT_WAKE_EVENT.wait(
+                min(CLIP_RESULT_CHECK_INTERVAL, remaining_grace)
+            )
+            continue
+
+        # Ten minutes of repeated empty DB checks have elapsed. One more DB
+        # check has just completed above; only now enter deep sleep.
+        logging.info(
+            "AIFIMS RESULT WORKER IDLE FOR 10 MINUTES — ENTERING DEEP SLEEP"
+        )
+        idle_since = None
+        _CLIP_RESULT_WAKE_EVENT.wait()
+        logging.info("AIFIMS RESULT WORKER WOKE — NEW TASK SIGNAL RECEIVED")
 
 
 def group_clip_start_result_worker():
@@ -9650,7 +9663,6 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 
 
-
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -10987,7 +10999,6 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
-
 #END
 
 
