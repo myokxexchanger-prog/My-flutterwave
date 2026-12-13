@@ -10674,7 +10674,7 @@ def photo_system_leave_callback(call):
     try:
         photo_system_send_user_photo(
             payload,
-            f"Malam {group_clip_safe(full_name)} A nemo a Telegram\n"
+            f"Malam {group_clip_safe(full_name)} \n"
             "Na duba hoton kuma gaskiya wannan ya fita daga hurumina\n"
             "Kasani ni ba mutum bane akwai aiyuka da aka kayyade zanyi, Don haka tintubi ADMIN"
         )
