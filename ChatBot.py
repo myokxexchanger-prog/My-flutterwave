@@ -4249,6 +4249,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -5665,8 +5666,9 @@ def group_clip_fetch_items_for_group_keys(group_keys):
         rows = cur.fetchall() or []
         # Read file_name only when the existing catalogue has that column.
         cur.execute("""SELECT EXISTS (SELECT 1 FROM information_schema.columns
-                     WHERE table_name='items' AND column_name='file_name')""")
-        if cur.fetchone()[0]:
+                     WHERE table_name='items' AND column_name='file_name') AS has_file_name""")
+        has_file_name_row = cur.fetchone() or {}
+        if bool(has_file_name_row.get("has_file_name")):
             cur.execute("SELECT id,file_name FROM items WHERE group_key=ANY(%s)", (list(group_keys),))
             names = {int(r['id']): r.get('file_name') for r in cur.fetchall()}
             for row in rows: row['file_name'] = names.get(int(row['id']))
@@ -8309,8 +8311,9 @@ def ai_order_fetch_delivery_items(order_id, group_key):
             movie_cur.execute("SELECT id,title,file_id,group_key FROM items WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC", (str(group_key),))
             catalogue_rows = movie_cur.fetchall() or []
             if catalogue_rows:
-                movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
-                if movie_cur.fetchone()[0]:
+                movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name') AS has_file_name")
+                has_file_name_row = movie_cur.fetchone() or {}
+                if bool(has_file_name_row.get("has_file_name")):
                     movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s", (str(group_key),))
                     catalogue_names = {int(x['id']): x.get('file_name') for x in movie_cur.fetchall()}
                 else:
@@ -8342,8 +8345,9 @@ def ai_order_fetch_delivery_items(order_id, group_key):
             movie_cur.execute("""SELECT id,title,file_id,group_key FROM items
                 WHERE group_key=%s AND file_id IS NOT NULL ORDER BY id ASC""",(str(group_key),))
             rows = movie_cur.fetchall() or []
-            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
-            if movie_cur.fetchone()[0]:
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name') AS has_file_name")
+            has_file_name_row = movie_cur.fetchone() or {}
+            if bool(has_file_name_row.get("has_file_name")):
                 movie_cur.execute("SELECT id,file_name FROM items WHERE group_key=%s",(str(group_key),))
                 names={int(x['id']):x.get('file_name') for x in movie_cur.fetchall()}
             else: names={}
@@ -8363,8 +8367,9 @@ def ai_order_fetch_delivery_items(order_id, group_key):
             movie_cur=movie_conn.cursor(cursor_factory=RealDictCursor)
             movie_cur.execute("SELECT id,title,group_key FROM items WHERE id=ANY(%s)",(ids,))
             meta={int(x['id']):x for x in (movie_cur.fetchall() or [])}
-            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name')")
-            if movie_cur.fetchone()[0]:
+            movie_cur.execute("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='items' AND column_name='file_name') AS has_file_name")
+            has_file_name_row = movie_cur.fetchone() or {}
+            if bool(has_file_name_row.get("has_file_name")):
                 movie_cur.execute("SELECT id,file_name FROM items WHERE id=ANY(%s)",(ids,))
                 for x in movie_cur.fetchall():
                     if int(x['id']) in meta: meta[int(x['id'])]['file_name']=x.get('file_name')
@@ -10965,6 +10970,14 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
+
+
+
+
+
+
+
+
 
 
 
