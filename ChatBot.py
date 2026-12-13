@@ -4249,9 +4249,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
-
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -4821,6 +4818,8 @@ CLIP_RESULT_CHECK_INTERVAL = 2
 CLIP_RESULT_THREAD_STARTED = False
 _CLIP_RESULT_LOCK = threading.Lock()
 _CLIP_RESULT_DELIVERY_LOCK = threading.Lock()
+# Wakes the result worker immediately after Bot 1 commits a new AI task.
+_CLIP_RESULT_WAKE_EVENT = threading.Event()
 # Active Change Movie sessions: one pending replacement per operator.
 _CHANGE_MOVIE_SESSIONS = {}
 _CHANGE_MOVIE_LOCK = threading.Lock()
@@ -4842,8 +4841,9 @@ def group_clip_debug(*args, **kwargs):
 
 
 AI_MOVIE_COMPANY_PRIORITY = (
-    "Sultan", "Algaita", "Mega", "Fikira", "Gwani",
-    "Ysf zamani", "C man", "D love", "Alhussain", "Badawa", "Pk studio",
+    "Algaita", "Sultan", "Mega", "Fikira", "Gwani", "C man",
+    "D love", "Ysf Zamani", "Badawa", "Alhussain", "Ss Record",
+    "Pk studio", "Dan Talaka", "SAY", "Mai Maggi", "YC2k", "Muhabbat",
 )
 
 # ============================================================
@@ -5190,6 +5190,7 @@ def group_clip_create_task(message, video_info, ack_message,
               video_info["file_id"], video_info["file_unique_id"], video_info["file_name"],
               video_info["mime_type"], video_info["file_size"], getattr(user, "language_code", None)))
         conn.commit()
+        _CLIP_RESULT_WAKE_EVENT.set()
         logging.info("PRIVATE VIDEO TASK CREATED: %s", task_id)
         return str(task_id)
     except Exception:
@@ -5355,6 +5356,7 @@ def group_clip_admin_short_create_task(message, media, relay_message=None):
                 int(relay_media["file_size"] or 0)
             ))
         conn.commit()
+        _CLIP_RESULT_WAKE_EVENT.set()
         logging.info("ADMIN_SHORT AI TASK CREATED task=%s message=%s", task_id, message_id)
         return task_id, True
     except Exception:
@@ -5678,18 +5680,21 @@ def group_clip_fetch_items_for_group_keys(group_keys):
 # 13. COMPANY DETECTION + PRIORITY
 # ============================================================
 def group_clip_detect_company(title):
-    """Find configured dubbing company anywhere in a title, including before/after year."""
+    """Detect only a configured dubbing company, wherever it appears in an item title."""
     text = str(title or "")
     normalized = " " + group_clip_normalize_words(text) + " "
+    # Priority order is intentional: the first company found is the strongest label.
     for company in AI_MOVIE_COMPANY_PRIORITY:
         token = " " + group_clip_normalize_words(company) + " "
         if token.strip() and token in normalized:
             return company
-    for section in re.findall(r"\(([^()]*)\)|\[([^\]]*)\]|\{([^}]*)\}", text):
+    # Brackets are supported, but arbitrary bracket text is not a company.
+    for section in re.findall(r"\(([^()]*)\)|\[([^]]*)\]|\{([^}]*)\}", text):
         for candidate in section:
-            candidate = re.sub(r"[^A-Za-z0-9 &'_-]", " ", candidate).strip(" -_'")
-            if candidate and len(candidate) <= 45:
-                return candidate
+            candidate_key = group_clip_normalize_words(candidate)
+            for company in AI_MOVIE_COMPANY_PRIORITY:
+                if candidate_key == group_clip_normalize_words(company):
+                    return company
     return None
 
 
@@ -6348,15 +6353,13 @@ def group_clip_delete_user_submission(payload):
 
 
 def group_clip_send_ai_not_identified_to_user(payload):
-    """Tell the user that AI could not identify the movie in our catalogue."""
+    """Return the exact submitted video with a clear not-found/admin-review caption."""
     payload = group_clip_json_dict(payload)
     user_id = int(payload["user_id"])
     caption = (
-        "<b>Yi hakuri, na duba fina-finan da suke gareni amma ban samu wannan fim din ba.</b>\n\n"
-        "<b>Amma na tura sakon zuwa ga admin. Zan duba nan ba da jimawa ba; idan akwai fim din zan sanar da kai.</b>\n\n"
-        "<b>Mun gode sosai 🙏</b>"
+        "<b>Na duba bidiyon da ka turo amma Gaskiya na riga na duba fina-finan da suke bangarena ban samu fim din ba.</b>\n\n"
+        "<b>Amma ka dan kara jira kadan domin na aika bidiyon zuwa ga Admin domin ya duba maka fim din.</b>"
     )
-
     sent = bot.copy_message(
         chat_id=user_id,
         from_chat_id=int(payload["telegram_chat_id"]),
@@ -6747,8 +6750,31 @@ def group_clip_admin_delete_pending_orders(message):
 
 
 # ============================================================
-# 19. COMPLETED TASK POLLER — EVERY TWO SECONDS
+# 19. COMPLETED TASK WORKER — SLEEPS WHEN THERE IS NO ACTIVE WORK
 # ============================================================
+def group_clip_has_active_tasks():
+    """Return True while any movie-identification task still needs Bot 1/AI work."""
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM tasks
+                WHERE task_type='movie_identification'
+                  AND status IN ('pending','processing','completed')
+                  AND COALESCE(payload->>'bot1_delivered','false') <> 'true'
+            )
+        """)
+        row = cur.fetchone()
+        return bool(row and row[0])
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
 def group_clip_check_completed_tasks():
     if not _CLIP_RESULT_DELIVERY_LOCK.acquire(blocking=False):
         return
@@ -6771,28 +6797,64 @@ def group_clip_check_completed_tasks():
             if cur: cur.close()
             conn.close()
         for task_id,payload,result_json in rows:
-            try:
-                group_clip_process_completed_task(task_id,payload,result_json)
-            except LookupError as error:
-                logging.warning("AI MOVIE NOT FOUND — TASK %s: %s",task_id,error)
-                group_clip_debug("An samu matsalar lookup — ba a samu fim/file ba",task_id,error=error)
-            except Exception:
-                logging.exception("AI MOVIE ORDER PROCESSING FAILED task=%s",task_id)
-                group_clip_debug("AN SAMU KUSKURE A CIKIN AI MOVIE ORDER PROCESSING",
-                                 task_id,error=traceback.format_exc())
+            task_error = None
+            for attempt in range(1, 4):
+                try:
+                    group_clip_process_completed_task(task_id,payload,result_json)
+                    task_error = None
+                    break
+                except Exception as error:
+                    task_error = error
+                    logging.exception("AI MOVIE PROCESSING FAILED task=%s attempt=%s/3",
+                                      task_id, attempt)
+                    if attempt < 3:
+                        time.sleep(min(attempt, 2))
+            if task_error is not None:
+                # Keep status='completed' and bot1_delivered unchanged. The task
+                # remains eligible for the next worker cycle after this alert.
+                logging.error("AI MOVIE TASK LEFT COMPLETED FOR RETRY task=%s", task_id)
+                try:
+                    bot.send_message(
+                        CLIP_ADMIN_ID,
+                        "<b>❌ AI MOVIE TASK — DB/PROCESSING ERROR</b>\n"
+                        f"<b>Task ID:</b> <code>{group_clip_safe(task_id)}</code>\n"
+                        "<b>Attempts:</b> 3\n"
+                        "<b>Status:</b> COMPLETED (an bar shi domin sake gwadawa)\n\n"
+                        f"<code>{group_clip_safe(repr(task_error))[:3000]}</code>",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    logging.exception("FAILED TO NOTIFY ADMIN ABOUT AI TASK FAILURE task=%s", task_id)
+
     finally:
         _CLIP_RESULT_DELIVERY_LOCK.release()
 
 
 def group_clip_result_worker():
-    logging.info("AIFIMS RESULT WORKER STARTED — CHECK EVERY 2 SECONDS")
+    logging.info("AIFIMS RESULT WORKER STARTED — IDLE SLEEP ENABLED")
     group_clip_debug("AIfims result worker ya fara aiki")
     while True:
+        # Clear first, then inspect the DB. This ordering prevents a newly
+        # committed task's wake-up signal from being lost between the check
+        # and the wait below.
+        _CLIP_RESULT_WAKE_EVENT.clear()
         try:
             group_clip_check_completed_tasks()
+            active_work = group_clip_has_active_tasks()
         except Exception:
             logging.exception("AIFIMS RESULT WORKER ERROR — WILL RETRY")
-        time.sleep(CLIP_RESULT_CHECK_INTERVAL)
+            # A DB error must not put the worker to sleep indefinitely.
+            _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
+            continue
+
+        if active_work:
+            # Bot 2 may still be processing a pending task. Keep checking until
+            # it becomes completed/delivered, as before.
+            _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
+        else:
+            logging.info("AIFIMS RESULT WORKER IDLE — NO PENDING/PROCESSING/COMPLETED TASKS; SLEEPING")
+            # No active tasks remain. A newly committed Bot 1 task wakes us.
+            _CLIP_RESULT_WAKE_EVENT.wait()
 
 
 def group_clip_start_result_worker():
@@ -8827,47 +8889,142 @@ def group_clip_ai_review_update_task(task_id, values):
 
 
 def group_clip_ai_review_find_items_by_title(movie_title):
-    """Resolve operator title through movies_name aliases/year, then rank every linked items group."""
-    raw = str(movie_title or '').strip()
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", raw)
-    if not year_match:
+    """Resolve Movie Checker titles using ONLY items.title and items.group_key.
+
+    A supplied year/company token is part of the match. If the operator omits
+    information that leaves more than one distinct items group possible, do
+    not guess: return ambiguous so the existing file/video + Done workflow runs.
+    """
+    raw = str(movie_title or "").strip()
+    query_key = group_clip_normalize_words(raw)
+    if not query_key:
         return None, "not_found"
-    year = int(year_match.group(1))
-    clean_title, _company = group_clip_strip_company_from_title(raw)
-    clean_title = re.sub(r"\b" + str(year) + r"\b", " ", clean_title)
-    clean_title = re.sub(r"\s+", " ", clean_title).strip()
-    groups = group_clip_find_movie_group_keys(clean_title, year)
-    if not groups:
+
+    query_tokens = set(query_key.split())
+    # Search the actual catalogue table. Do not consult movies_name or any alias table.
+    conn = get_conn()
+    cur = None
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""
+            SELECT group_key, title
+            FROM items
+            WHERE group_key IS NOT NULL AND title IS NOT NULL
+            GROUP BY group_key, title
+            ORDER BY group_key ASC
+        """)
+        catalogue_rows = cur.fetchall() or []
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    # A group is a candidate when all words supplied by the checker are present
+    # in its stored items.title. This deliberately treats bracketed and
+    # unbracketed company names alike while retaining year/company distinctions.
+    matched_groups = {}
+    for row in catalogue_rows:
+        group_key = str(row.get("group_key") or "").strip()
+        item_title = str(row.get("title") or "").strip()
+        if not group_key or not item_title:
+            continue
+        item_tokens = set(group_clip_normalize_words(item_title).split())
+        if query_tokens.issubset(item_tokens):
+            matched_groups.setdefault(group_key, item_title)
+
+    # Conservative typo tolerance for multi-word names only. Never discard a
+    # supplied year or company token to manufacture a match.
+    if not matched_groups and len(query_tokens) >= 2:
+        from difflib import SequenceMatcher
+        scored_groups = {}
+        for row in catalogue_rows:
+            group_key = str(row.get("group_key") or "").strip()
+            item_title = str(row.get("title") or "").strip()
+            item_key = group_clip_normalize_words(item_title)
+            if not group_key or not item_key:
+                continue
+            item_tokens = set(item_key.split())
+            # Every numeric token (especially release year) must still match.
+            numeric_tokens = {token for token in query_tokens if token.isdigit()}
+            if not numeric_tokens.issubset(item_tokens):
+                continue
+            score = SequenceMatcher(None, query_key, item_key).ratio()
+            if score >= 0.90:
+                previous = scored_groups.get(group_key)
+                if previous is None or score > previous[0]:
+                    scored_groups[group_key] = (score, item_title)
+        if scored_groups:
+            # Even if one fuzzy score is higher, multiple distinct groups are
+            # still ambiguous; never silently choose the closest-looking film.
+            matched_groups = {
+                key: value[1] for key, value in scored_groups.items()
+            }
+
+    if not matched_groups:
         return None, "not_found"
-    keys = list(dict.fromkeys(str(x['group_key']) for x in groups if x.get('group_key')))
-    rows = group_clip_fetch_items_for_group_keys(keys)
-    selected, reason = group_clip_select_movie_group(groups, rows)
-    if not selected:
-        return None, "no_files" if reason == "no_files" else "ambiguous"
-    usable = [x for x in selected['items'] if x.get('file_id')]
-    if not usable:
+    if len(matched_groups) > 1:
+        return None, "ambiguous"
+
+    selected_group_key = next(iter(matched_groups))
+    selected_items = group_clip_fetch_items_for_group_keys([selected_group_key])
+    selected_items = sorted(
+        [item for item in selected_items if item.get("file_id")],
+        key=lambda item: int(item["id"])
+    )
+    if not selected_items:
         return None, "no_files"
-    price = int(usable[0].get('price') or 0)
+
+    price = int(selected_items[0].get("price") or 0)
     if price <= 0:
         return None, "invalid_price"
-    return {"group_key": selected['group_key'], "items": usable, "price": price,
-            "company": selected.get('company')}, "matched"
+
+    return {
+        "group_key": selected_group_key,
+        "items": selected_items,
+        "price": price,
+        "company": group_clip_detect_company(matched_groups[selected_group_key])
+    }, "matched"
+
+
+def group_clip_localized_company_key(company):
+    """Canonicalize AI/company spellings that differ from items.title."""
+    key = group_clip_normalize_words(company)
+    aliases = {
+        "yusuf zamani": "ysf zamani",
+        "yusuf zaman": "ysf zamani",
+        "ysf zaman": "ysf zamani",
+    }
+    return aliases.get(key, key)
+
+
+def group_clip_localized_title_core(title, company=None):
+    """Remove company and routine catalogue suffix metadata from a title."""
+    core, _detected = group_clip_strip_company_from_title(str(title or ""))
+    supplied_company = group_clip_localized_company_key(company)
+    if supplied_company:
+        variants = [supplied_company]
+        if supplied_company == "ysf zamani":
+            variants.extend(["yusuf zamani", "yusuf zaman", "ysf zaman"])
+        for variant in sorted(set(variants), key=len, reverse=True):
+            core = re.sub(
+                r"(?<![A-Za-z0-9])" + re.escape(variant) + r"(?![A-Za-z0-9])",
+                " ", core, flags=re.I
+            )
+    core = re.sub(r"\b(?:18|19|20|21)\d{2}\b", " ", core)
+    core = re.sub(r"\b(?:MASTER|DUBSTUDIO|DUB\s*STUDIO|HD|FHD|FULL|WEBRIP|WEB|720P|1080P|1440P|2160P|4K)\b", " ", core, flags=re.I)
+    core = re.sub(r"\b(?:EP|EPISODE|PART)\s*\d+\b", " ", core, flags=re.I)
+    return group_clip_title_match_key(core)
 
 
 def group_clip_find_items_by_title_and_company(movie_title, company):
-    """
-    Require BOTH the AI movie title and the dubbing company to appear in items.title.
-    Company may appear in parentheses, at the end, or elsewhere in the title.
-    More than one matching group_key is ambiguous and must go to Movie Checker.
+    """Match localized AI title + dubbing company against items.title only.
+
+    Company and title are both mandatory. Bracketed/unbracketed company names,
+    year placement, and known company aliases are supported. Multiple distinct
+    group_key values are ambiguous and must go to the existing Movie Checker.
     """
     title_key = group_clip_title_match_key(movie_title)
-    company_key = group_clip_normalize_words(company)
-    # AI may return the full spelling while items stores the established short form.
-    company_aliases = {
-        "yusuf zamani": "ysf zamani",
-        "yusuf zaman": "ysf zamani"
-    }
-    company_key = company_aliases.get(company_key, company_key)
+    company_key = group_clip_localized_company_key(company)
     if not title_key or not company_key:
         return None, "not_found"
 
@@ -8875,44 +9032,48 @@ def group_clip_find_items_by_title_and_company(movie_title, company):
     cur = None
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        # Broad SQL candidate retrieval; exact normalized checks happen in Python.
         cur.execute("""
             SELECT id,title,price,file_id,group_key
             FROM items
-            WHERE title ILIKE %s
+            WHERE group_key IS NOT NULL AND title IS NOT NULL
             ORDER BY id ASC
-            LIMIT 500
-        """, (f"%{str(movie_title).strip()}%",))
+        """)
         candidates = cur.fetchall() or []
     finally:
         if cur:
             cur.close()
         conn.close()
 
-    matched = []
+    matched_groups = {}
+    matched_companies = {}
     for item in candidates:
-        item_title = str(item.get("title") or "")
-        item_key = group_clip_title_match_key(item_title)
-        item_words = group_clip_normalize_words(item_title)
-        title_ok = bool(item_key and (
-            item_key == title_key
-            or title_key in item_key
-            or set(title_key.split()).issubset(set(item_key.split()))
-        ))
-        company_ok = bool(
-            company_key
-            and (" " + company_key + " ") in (" " + item_words + " ")
-        )
-        if title_ok and company_ok and item.get("group_key"):
-            matched.append(item)
+        group_key = str(item.get("group_key") or "").strip()
+        item_title = str(item.get("title") or "").strip()
+        if not group_key or not item_title:
+            continue
 
-    group_keys = {str(item["group_key"]) for item in matched}
-    if not matched or not group_keys:
+        detected_company = group_clip_detect_company(item_title)
+        if not detected_company:
+            continue
+        if group_clip_localized_company_key(detected_company) != company_key:
+            continue
+
+        item_title_key = group_clip_localized_title_core(item_title, company)
+        if not item_title_key:
+            continue
+        # Exact normalized title match after removing company/year/suffix.
+        # This avoids confusing a different film or a different company.
+        query_title_key = group_clip_localized_title_core(movie_title, company)
+        if item_title_key == query_title_key:
+            matched_groups.setdefault(group_key, []).append(item)
+            matched_companies[group_key] = detected_company
+
+    if not matched_groups:
         return None, "not_found"
-    if len(group_keys) > 1:
+    if len(matched_groups) > 1:
         return None, "ambiguous"
 
-    selected_key = next(iter(group_keys))
+    selected_key = next(iter(matched_groups))
     selected_items = group_clip_fetch_items_for_group_keys([selected_key])
     selected_items = sorted(
         [item for item in selected_items if item.get("file_id")],
@@ -8923,11 +9084,16 @@ def group_clip_find_items_by_title_and_company(movie_title, company):
     price = int(selected_items[0].get("price") or 0)
     if price <= 0:
         return None, "invalid_price"
+    selected_company = matched_companies.get(selected_key) or company
+    for item in selected_items:
+        item["_company"] = selected_company
     return {
         "group_key": selected_key,
         "items": selected_items,
-        "price": price
+        "price": price,
+        "company": selected_company,
     }, "matched"
+
 
 
 def group_clip_ai_review_create_order(
@@ -9463,7 +9629,6 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 
 
-
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -9655,13 +9820,10 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         # Keep the original customer photo until a reviewer chooses an outcome.
         # The acknowledgement is text-only; final outcome/order will resend the
         # stored original photo with its new caption, then delete the old photo.
-        ack = bot.send_message(
-            chat_id=user_id,
-            text=(
-                "<b>Na karɓi hotonka amma ban samu tabbacin fim ɗin ba tukuna.</b>\n\n"
-                "<b>Na tura hoton zuwa Movie Checker domin a duba shi. Ka jira sanarwata. 🙏</b>"
-            ),
-            parse_mode="HTML"
+        ack = photo_system_send_user_photo(
+            payload,
+            "<b>Na duba hoton da ka turo amma Gaskiya na riga na duba fina finan da suke bangarena ban samu fim din ba.</b>\n\n"
+            "<b>Amma ka dan kara jira kadan domin na aika hoton zuwa ga Admin domin ya duba maka fim din.</b>"
         )
         photo_system_update_task(task_id, {
             "ack_message_id": int(ack.message_id),
@@ -9674,6 +9836,60 @@ def photo_system_send_ai_review_to_checker(task_id, payload, reason, movie_title
         )
 
     return sent
+
+
+def photo_system_route_payment_proof(task_id, payload):
+    """Send a Bot2-identified payment receipt to its sender and Admin only."""
+    payload = group_clip_json_dict(payload)
+    user_id = int(payload.get("user_id") or 0)
+    if not user_id:
+        raise ValueError("Payment proof task ba shi da user_id.")
+
+    first_name = str(payload.get("first_name") or "").strip()
+    last_name = str(payload.get("last_name") or "").strip()
+    full_name = " ".join(part for part in (first_name, last_name) if part) or "Unknown"
+    username = str(payload.get("username") or "").strip()
+    user_tag = "@" + username.lstrip("@") if username else "Babu username"
+    photo_file_id = str(payload.get("photo_file_id") or payload.get("file_id_bot1") or "")
+    if not photo_file_id:
+        raise ValueError("Payment proof task ba shi da photo_file_id.")
+
+    # Notify Admin with the exact original receipt. Save the message ID so a
+    # later retry does not send duplicate copies if the user notification fails.
+    if not payload.get("payment_proof_admin_notified"):
+        admin_caption = (
+            "<b>⚠️ AN TURO SHEDAR BIYAN KUDI</b>\n\n"
+            f"<b>Sunan user:</b> {group_clip_safe(full_name)}\n"
+            f"<b>User ID:</b> <code>{user_id}</code>\n"
+            f"<b>User Tag:</b> {group_clip_safe(user_tag)}\n\n"
+            "Wannan user ya turo shedar biyan kudi."
+        )
+        admin_message = bot.send_photo(
+            chat_id=int(CLIP_ADMIN_ID), photo=photo_file_id,
+            caption=admin_caption, parse_mode="HTML"
+        )
+        photo_system_update_task(task_id, {
+            "payment_proof_admin_notified": True,
+            "payment_proof_admin_message_id": int(admin_message.message_id),
+            "payment_proof_admin_chat_id": int(CLIP_ADMIN_ID)
+        })
+        payload["payment_proof_admin_notified"] = True
+
+    # Resend the same receipt to the user. This helper deletes the original
+    # user photo and its old waiting/acknowledgement message after send success.
+    if not payload.get("payment_proof_user_notified"):
+        user_message = photo_system_send_user_photo(
+            payload,
+            "<b>NAGA KA TURO SHEDAR BIYAN KUDI\nSAIDAI WANNAN BA HURUMINA BANE\n\n"
+            "Dan Allah ka tintubi Admin</b>"
+        )
+        photo_system_update_task(task_id, {
+            "payment_proof_user_notified": True,
+            "payment_proof_user_message_id": int(user_message.message_id),
+            "payment_proof_routed": True,
+            "photo_ignored_payment_proof": True,
+            "bot1_delivered": True
+        }, status="completed")
 
 
 def photo_system_process_completed_task(task_id, payload, result_json):
@@ -9692,11 +9908,7 @@ def photo_system_process_completed_task(task_id, payload, result_json):
     payload["image_match_type"] = match_type
     result_type = str(result_json.get("result_type") or "").strip().casefold()
     if match_type == "payment_proof" or result_type == "payment_proof":
-        photo_system_update_task(
-            task_id,
-            {"bot1_delivered": True, "photo_ignored_payment_proof": True},
-            status="completed"
-        )
+        photo_system_route_payment_proof(task_id, payload)
         return
     raw_title = (
         result_json.get("movie_title")
@@ -9868,6 +10080,7 @@ def photo_system_create_task(
             "file_unique_id": str(photo_unique_id or ""),
             "file_type": "photo",
             "media_type": "image",
+            "photo_ai_queued": True,
             "file_size": 0,
             "caption": message.caption or "",
             "user_id": int(user.id),
@@ -9915,6 +10128,7 @@ def photo_system_create_task(
             getattr(user, "language_code", None)
         ))
         conn.commit()
+        _CLIP_RESULT_WAKE_EVENT.set()
         return task_id, payload
     except Exception:
         conn.rollback()
@@ -10122,6 +10336,20 @@ def photo_system_receive_photo(message):
         }
 
 
+def photo_system_task_save_error_notice(user_id, error, attempt_count=3):
+    """Notify the configured admin when photo task persistence fails all retries."""
+    details = (
+        "<b>❌ PHOTO TASK DATABASE SAVE FAILED</b>\n"
+        f"<b>User ID:</b> <code>{int(user_id)}</code>\n"
+        f"<b>Attempts:</b> {int(attempt_count)}\n"
+        f"<code>{group_clip_safe(str(error)[:3000])}</code>"
+    )
+    try:
+        bot.send_message(int(CLIP_ADMIN_ID), details, parse_mode="HTML")
+    except Exception:
+        logging.exception("PHOTO TASK DB FAILURE ADMIN DEBUG SEND FAILED user=%s", user_id)
+
+
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_yes:")))
 def photo_system_yes_callback(call):
     if not call.message or not call.from_user:
@@ -10140,9 +10368,10 @@ def photo_system_yes_callback(call):
         entry["processing"] = True
     message = entry["message"]
     copied = None
+    task_id = None
     try:
-        # First relay the confirmed private photo into Clip, matching the
-        # established private-video pipeline. Bot2 will download this copy.
+        # Relay to Clip first, but DO NOT tell the customer that processing
+        # started until the complete task transaction is committed in the DB.
         copied = bot.copy_message(
             chat_id=int(CLIP_CHANNEL_VIDEO),
             from_chat_id=int(message.chat.id),
@@ -10152,7 +10381,36 @@ def photo_system_yes_callback(call):
             ),
             parse_mode="HTML"
         )
-        waiting = bot.edit_message_text(
+
+        last_db_error = None
+        for attempt in range(1, 4):
+            try:
+                task_id, payload = photo_system_create_task(
+                    message,
+                    message.photo[-1].file_id,
+                    getattr(message.photo[-1], "file_unique_id", ""),
+                    type("WaitingMessage", (), {"message_id": int(entry["prompt_message_id"])})(),
+                    source_chat_id=int(CLIP_CHANNEL_VIDEO),
+                    source_message_id=int(copied.message_id)
+                )
+                break
+            except Exception as db_error:
+                last_db_error = db_error
+                logging.exception(
+                    "PHOTO TASK DB SAVE ATTEMPT %s/3 FAILED user=%s",
+                    attempt, user_id
+                )
+                if attempt < 3:
+                    time.sleep(0.5)
+        if not task_id:
+            raise RuntimeError(
+                "Photo task DB insert failed after 3 attempts: " + str(last_db_error)
+            ) from last_db_error
+
+        payload["task_id"] = task_id
+
+        # Only after DB success may the user see the normal waiting message.
+        bot.edit_message_text(
             "<b>Ok Karka damu yanzu ina bincika hoton don sanin meye acikin hoton. "
             "Ka jira minti kadan ina kan aikin🙏🥰</b>",
             chat_id=entry["prompt_chat_id"],
@@ -10160,19 +10418,6 @@ def photo_system_yes_callback(call):
             parse_mode="HTML",
             reply_markup=None
         )
-        task_id, payload = photo_system_create_task(
-            message,
-            message.photo[-1].file_id,
-            getattr(message.photo[-1], "file_unique_id", ""),
-            waiting,
-            source_chat_id=int(CLIP_CHANNEL_VIDEO),
-            source_message_id=int(copied.message_id)
-        )
-        payload["task_id"] = task_id
-        photo_system_update_task(task_id, {
-            "media_type": "image",
-            "photo_ai_queued": True
-        })
         with _PHOTO_CONFIRM_LOCK:
             _PHOTO_CONFIRMATIONS.pop(entry_key, None)
         try:
@@ -10184,18 +10429,40 @@ def photo_system_yes_callback(call):
         except Exception:
             logging.exception("PHOTO CONFIRM BUTTON REMOVAL FAILED")
         bot.answer_callback_query(call.id, "An karɓi hoton. AI na bincikawa.")
-    except Exception:
+    except Exception as error:
         logging.exception("PHOTO SYSTEM CONFIRM FLOW FAILED")
-        if copied is not None:
+        if copied is not None and not task_id:
             try:
                 bot.delete_message(int(CLIP_CHANNEL_VIDEO), int(copied.message_id))
             except Exception:
                 logging.exception("PHOTO CONFIRM FAILURE CLIP COPY CLEANUP FAILED")
-        with _PHOTO_CONFIRM_LOCK:
-            failed_entry = _PHOTO_CONFIRMATIONS.get(entry_key)
-            if failed_entry:
-                failed_entry["processing"] = False
-        bot.answer_callback_query(call.id, "An samu matsala wajen karɓar hoton. Ka sake gwadawa.", show_alert=True)
+        if not task_id:
+            photo_system_task_save_error_notice(user_id, error, 3)
+            failure_text = (
+                "<b>An samu tangardar na’ura wajen karɓar hotonka. "
+                "Don Allah ka sake gwadawa anjima kaɗan.</b>"
+            )
+            try:
+                bot.edit_message_text(
+                    failure_text,
+                    chat_id=entry["prompt_chat_id"],
+                    message_id=entry["prompt_message_id"],
+                    parse_mode="HTML",
+                    reply_markup=None
+                )
+            except Exception:
+                logging.exception("PHOTO DB FAILURE USER NOTICE EDIT FAILED")
+                try:
+                    bot.send_message(user_id, failure_text, parse_mode="HTML")
+                except Exception:
+                    logging.exception("PHOTO DB FAILURE USER NOTICE SEND FAILED")
+            with _PHOTO_CONFIRM_LOCK:
+                _PHOTO_CONFIRMATIONS.pop(entry_key, None)
+        else:
+            # A task exists; do not report a DB-insert failure or delete its Clip source.
+            with _PHOTO_CONFIRM_LOCK:
+                _PHOTO_CONFIRMATIONS.pop(entry_key, None)
+        bot.answer_callback_query(call.id, "An samu tangarda wajen karɓar hoton.", show_alert=True)
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("photo_other:")))
@@ -10282,8 +10549,8 @@ def photo_system_none_callback(call):
     try:
         photo_system_send_user_photo(
             payload,
-            "<b>Kayi hakuri, Admin ya duba kuma ya tabbatar mana cewa babu wannan fim din a garemu (Bamu dashi).</b>\n\n"
-            "<b>Mun gode da amfani da AlgaitaBot🙏</b>"
+            "<b>Na duba hoton da ka turo amma Gaskiya na riga na duba fina finan da suke bangarena ban samu fim din ba.</b>\n\n"
+            "<b>Amma ka dan kara jira kadan domin na aika hoton zuwa ga Admin domin ya duba maka fim din.</b>"
         )
         photo_system_update_task(task_id, {"photo_admin_done": True, "photo_admin_outcome": "not_available"}, status="completed")
         photo_system_complete_checker(call, task_id, "❌ NOT AVAILABLE")
@@ -10698,9 +10965,6 @@ photo_system_start_timeout_worker()
 # ============================================================
 
 #END
-
-
-
 
 
 
@@ -15772,7 +16036,7 @@ def post_to_channel(m):
 
     bot.send_message(
         CHANNEL,
-        " <b>👀🤝\n\n 🤩Kada ka bari a baka labari! Koyi yadda zaka siya 🎬 fim a  cikin sauri, sauƙi kuma babu wahala\n\n Cikin aminci 100% ba tare da jira ko damuwa ba 🥰\n\n\n 🤖@Algaitabot\n\nDANNA (Click here) 🔥\n\n🔰🔰🔰🔰🔰</b>",
+        " <b>👀🤝\n\n 🤩Kada ka bari a baka labari! Koyi yadda zaka siya 🎬 fim a  cikin sauri, sauƙi kuma babu wahala\n\n Cikin aminci 100% ba tare da jira ko damuwa ba 🥰\n\n\n 🤖@Algaitabot\n\nDANNA (Click here) 🔥\n\n🔰🔰??🔰🔰</b>",
         parse_mode="HTML",
         reply_markup=kb
     )
