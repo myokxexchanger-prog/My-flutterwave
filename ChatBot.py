@@ -4250,6 +4250,10 @@ def movies_name_channel_handler(m):
 
 
 
+
+
+
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -6854,9 +6858,21 @@ def group_clip_result_worker():
             # it becomes completed/delivered, as before.
             _CLIP_RESULT_WAKE_EVENT.wait(CLIP_RESULT_CHECK_INTERVAL)
         else:
-            logging.info("AIFIMS RESULT WORKER IDLE — NO PENDING/PROCESSING/COMPLETED TASKS; SLEEPING")
-            # No active tasks remain. A newly committed Bot 1 task wakes us.
-            _CLIP_RESULT_WAKE_EVENT.wait()
+            logging.info(
+                "AIFIMS RESULT WORKER IDLE — NO PENDING/PROCESSING/COMPLETED TASKS; "
+                "WAITING 10 MINUTES BEFORE DEEP SLEEP"
+            )
+            # Keep a 10-minute grace window before deep sleep. A newly committed
+            # task wakes the worker immediately; otherwise it checks the DB again
+            # after the grace period before entering the indefinite event wait.
+            woke_for_new_task = _CLIP_RESULT_WAKE_EVENT.wait(600)
+            if woke_for_new_task:
+                logging.info("AIFIMS RESULT WORKER WOKE DURING 10-MINUTE GRACE WINDOW")
+                continue
+
+            # No task arrived during the grace window. Loop once more to confirm
+            # the DB is still empty, then enter deep sleep until a new task is committed.
+            logging.info("AIFIMS RESULT WORKER GRACE WINDOW EXPIRED — RECHECKING DATABASE")
 
 
 def group_clip_start_result_worker():
@@ -9634,6 +9650,7 @@ def group_clip_ai_review_receive_text(message):
 # ============================================================
 
 
+
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -10968,6 +10985,8 @@ photo_system_start_timeout_worker()
 # END PHOTO RECEIVER SYSTEM
 # PRIVATE DM ONLY
 # ============================================================
+
+#END
 
 #END
 
