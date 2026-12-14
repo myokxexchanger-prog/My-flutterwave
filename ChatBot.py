@@ -1185,6 +1185,469 @@ print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 
 
 
+# ============================================================
+# BACK DATABASE - ALL 11 TABLES
+# SHARED BACKUP STRUCTURE
+# TARGET: BACK_DB ONLY
+# ============================================================
+
+back_conn = None
+back_cur = None
+
+try:
+
+    # --------------------------------------------------------
+    # CONNECT TO BACK DB ONLY
+    # --------------------------------------------------------
+
+    back_conn = get_back_db_conn()
+
+    if back_conn is None:
+        raise RuntimeError("BACK DB connection returned None")
+
+    back_cur = back_conn.cursor()
+
+    # Prevent simultaneous schema initialization
+    # by multiple bot instances.
+    back_cur.execute(
+        "SELECT pg_advisory_xact_lock(%s)",
+        (7348291056712347,)
+    )
+
+    # ========================================================
+    # 1. WORKERS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS workers (
+        worker_id TEXT PRIMARY KEY,
+        bot_username TEXT,
+        bot_name TEXT,
+        status VARCHAR(30) DEFAULT 'offline',
+        capabilities JSONB DEFAULT '{}'::jsonb,
+        current_task_id UUID,
+        last_heartbeat TIMESTAMPTZ,
+        last_started_at TIMESTAMPTZ,
+        last_stopped_at TIMESTAMPTZ,
+        total_tasks INTEGER DEFAULT 0,
+        successful_tasks INTEGER DEFAULT 0,
+        failed_tasks INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    # ========================================================
+    # 2. CUSTOMERS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS customers (
+        user_id BIGINT PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        last_name TEXT,
+        real_name TEXT,
+        preferred_name TEXT,
+        preferred_name_consent BOOLEAN DEFAULT FALSE,
+        preferred_language VARCHAR(20) DEFAULT 'ha',
+        detected_language VARCHAR(20) DEFAULT 'ha',
+        language_mode VARCHAR(20) DEFAULT 'AUTO',
+        language_updated_at TIMESTAMPTZ,
+        first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+        last_interaction_at TIMESTAMPTZ,
+        last_session_started_at TIMESTAMPTZ,
+        last_session_ended_at TIMESTAMPTZ,
+        total_messages BIGINT DEFAULT 0,
+        is_blocked BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    # ========================================================
+    # 3. TASKS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS tasks (
+        task_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id BIGINT NOT NULL
+            REFERENCES customers(user_id)
+            ON DELETE CASCADE,
+        task_type VARCHAR(100) NOT NULL,
+        status VARCHAR(30) DEFAULT 'pending',
+        priority INTEGER DEFAULT 5,
+        assigned_worker TEXT
+            REFERENCES workers(worker_id)
+            ON DELETE SET NULL,
+        payload JSONB DEFAULT '{}'::jsonb,
+        result_json JSONB DEFAULT '{}'::jsonb,
+        error_message TEXT,
+        attempts INTEGER DEFAULT 0,
+        max_attempts INTEGER DEFAULT 5,
+        lease_until TIMESTAMPTZ,
+        heartbeat_at TIMESTAMPTZ,
+        started_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    # ========================================================
+    # 4. CHAT MESSAGES TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL
+            REFERENCES customers(user_id)
+            ON DELETE CASCADE,
+        task_id UUID
+            REFERENCES tasks(task_id)
+            ON DELETE SET NULL,
+        telegram_chat_id BIGINT,
+        telegram_message_id BIGINT,
+        reply_to_message_id BIGINT,
+        direction VARCHAR(20) NOT NULL,
+        sender_type VARCHAR(20) NOT NULL,
+        message_type VARCHAR(50) DEFAULT 'text',
+        content TEXT,
+        file_id TEXT,
+        file_unique_id TEXT,
+        file_name TEXT,
+        mime_type TEXT,
+        file_size BIGINT,
+        storage_channel_id BIGINT,
+        storage_message_id BIGINT,
+        language_code VARCHAR(20),
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        expires_at TIMESTAMPTZ
+            DEFAULT (NOW() + INTERVAL '12 hours'),
+        telegram_deleted BOOLEAN DEFAULT FALSE,
+        deleted_at TIMESTAMPTZ
+    )
+    """)
+
+    # ========================================================
+    # 5. MOVIES NAME TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS movies_name (
+        id BIGSERIAL PRIMARY KEY,
+        group_key TEXT UNIQUE,
+        original_title TEXT,
+        release_year INTEGER,
+        lead_actors TEXT
+    )
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE movies_name
+    ADD COLUMN IF NOT EXISTS id BIGSERIAL
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE movies_name
+    ADD COLUMN IF NOT EXISTS group_key TEXT
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE movies_name
+    ADD COLUMN IF NOT EXISTS original_title TEXT
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE movies_name
+    ADD COLUMN IF NOT EXISTS release_year INTEGER
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE movies_name
+    ADD COLUMN IF NOT EXISTS lead_actors TEXT
+    """)
+
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_name_group_key
+    ON movies_name (group_key)
+    """)
+
+    # ========================================================
+    # 6. BOT ORDER TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS bot_order (
+        id TEXT PRIMARY KEY,
+        user_id BIGINT,
+        movie_id INTEGER,
+        item_id INTEGER,
+        amount INTEGER,
+        paid INTEGER DEFAULT 0,
+        pay_ref TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        type VARCHAR(20) DEFAULT 'film',
+
+        task_id UUID,
+
+        group_key TEXT,
+        selected_movie_title TEXT,
+        selected_movie_year INTEGER,
+
+        checker_chat_id BIGINT,
+        checker_message_id BIGINT
+    )
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS task_id UUID
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS group_key TEXT
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS selected_movie_title TEXT
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS selected_movie_year INTEGER
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS checker_chat_id BIGINT
+    """)
+
+    back_cur.execute("""
+    ALTER TABLE bot_order
+    ADD COLUMN IF NOT EXISTS checker_message_id BIGINT
+    """)
+
+    # ========================================================
+    # 7. BOT ORDER ITEMS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS bot_order_items (
+        id BIGSERIAL PRIMARY KEY,
+
+        order_id TEXT NOT NULL
+            REFERENCES bot_order(id)
+            ON DELETE CASCADE,
+
+        item_id INTEGER NOT NULL,
+
+        file_id TEXT,
+
+        file_name TEXT,
+
+        price INTEGER DEFAULT 0,
+
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+        UNIQUE(order_id, item_id)
+    )
+    """)
+
+    # ========================================================
+    # 8. BOT ORDER PAYMENT MESSAGES TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS bot_order_payment_messages (
+        order_id TEXT NOT NULL,
+        user_id BIGINT NOT NULL,
+        message_id BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        deleted_at TIMESTAMPTZ
+    )
+    """)
+
+    # ========================================================
+    # 9. BOX OFFICE MOVIES TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS box_office_movies (
+        id BIGSERIAL PRIMARY KEY,
+        movie_name_year TEXT NOT NULL,
+        added_by BIGINT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS
+    idx_box_office_movies_name_year
+    ON box_office_movies (LOWER(TRIM(movie_name_year)))
+    """)
+
+    # ========================================================
+    # 10. MODELS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS models (
+        id BIGSERIAL PRIMARY KEY,
+        model_name TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_models_id
+    ON models (id)
+    """)
+
+    # ========================================================
+    # 11. APIS TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS apis (
+        id BIGSERIAL PRIMARY KEY,
+
+        api_name TEXT,
+        api_key TEXT NOT NULL UNIQUE,
+
+        status VARCHAR(10) NOT NULL DEFAULT 'ON'
+            CHECK (status IN ('ON', 'OFF')),
+
+        disabled_at TIMESTAMPTZ,
+        disabled_reason TEXT,
+
+        last_used_at TIMESTAMPTZ,
+        last_error TEXT,
+
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """)
+
+    # ========================================================
+    # ALL CHAT MESSAGES INDEXES
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_user
+    ON chat_messages(user_id, created_at DESC)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_expiry
+    ON chat_messages(expires_at)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_task
+    ON chat_messages(task_id)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_telegram
+    ON chat_messages(telegram_chat_id, telegram_message_id)
+    """)
+
+    # ========================================================
+    # TASKS INDEXES
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_tasks_status_priority
+    ON tasks(status, priority DESC, created_at)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_tasks_worker
+    ON tasks(assigned_worker, status)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_tasks_user
+    ON tasks(user_id, created_at DESC)
+    """)
+
+    # ========================================================
+    # WORKERS INDEX
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_workers_status
+    ON workers(status)
+    """)
+
+    # ========================================================
+    # CUSTOMERS INDEX
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_customers_last_interaction
+    ON customers(last_interaction_at)
+    """)
+
+    # ========================================================
+    # APIS INDEXES
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_apis_status
+    ON apis (status, id)
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS idx_apis_disabled_at
+    ON apis (disabled_at)
+    WHERE status = 'OFF'
+    """)
+
+    # ========================================================
+    # SAVE ALL BACK DB TABLES
+    # ========================================================
+
+    back_conn.commit()
+
+    print(
+        "✅ BACK DB: ALL 11 TABLES CREATED/CHECKED SUCCESSFULLY"
+    )
+
+except Exception as e:
+
+    if back_conn:
+        back_conn.rollback()
+
+    print(
+        "❌ BACK DB TABLE CREATION ERROR:",
+        repr(e)
+    )
+
+    raise
+
+finally:
+
+    if back_cur:
+        back_cur.close()
+
+    if back_conn:
+        back_conn.close()
+
+
+# ============================================================
+# BACK DB - ALL 11 TABLES INITIALIZATION FINISHED
+# ============================================================
+
+
+
+
+
 # =========================
 # WALLET DATABASE TABLES
 # =========================
@@ -2810,6 +3273,423 @@ start_back_db_auto_schema_builder()
 
 
 
+# ============================================================
+# MOVIES_NAME AUTO BACKUP
+# ALL CHAT DB -> BACK DB
+#
+# EXACT ROW COPY
+# PRESERVE ID, GROUP_KEY AND ALL VALUES
+# NEVER OVERWRITE EXISTING ROWS
+# NEVER DELETE ANY ROW
+# ============================================================
+
+import threading
+import psycopg2
+
+
+MOVIES_NAME_BACKUP_STARTED = False
+MOVIES_NAME_BACKUP_LOCK = threading.Lock()
+
+
+# ============================================================
+# MAIN BACKUP FUNCTION
+# ============================================================
+
+def backup_movies_name_to_back_db():
+
+    global MOVIES_NAME_BACKUP_STARTED
+
+    with MOVIES_NAME_BACKUP_LOCK:
+
+        if MOVIES_NAME_BACKUP_STARTED:
+            print("MOVIES_NAME BACKUP ALREADY STARTED.")
+            return
+
+        MOVIES_NAME_BACKUP_STARTED = True
+
+    source_conn = None
+    destination_conn = None
+
+    source_cur = None
+    destination_cur = None
+
+    copied_count = 0
+    inserted_count = 0
+    already_existing_count = 0
+
+    batch_size = 500
+
+    columns = [
+        "id",
+        "group_key",
+        "original_title",
+        "release_year",
+        "lead_actors"
+    ]
+
+    try:
+
+        # ----------------------------------------------------
+        # 1. CONNECT TO ALL CHAT DB
+        # ----------------------------------------------------
+
+        source_conn = get_all_chat_db_conn()
+
+        if source_conn is None:
+            raise RuntimeError(
+                "ALL CHAT DB connection returned None."
+            )
+
+        # Named cursor allows batch reading.
+        source_cur = source_conn.cursor(
+            name="movies_name_backup_source_cursor"
+        )
+
+        source_cur.itersize = batch_size
+
+        source_cur.execute("""
+            SELECT
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            FROM public.movies_name
+            ORDER BY id
+        """)
+
+        # ----------------------------------------------------
+        # 2. CONNECT TO BACK DB
+        # ----------------------------------------------------
+
+        destination_conn = get_back_db_conn()
+
+        if destination_conn is None:
+            raise RuntimeError(
+                "BACK DB connection returned None."
+            )
+
+        destination_cur = destination_conn.cursor()
+
+        # ----------------------------------------------------
+        # 3. GET SOURCE ROW COUNT
+        # ----------------------------------------------------
+
+        count_cur = source_conn.cursor()
+
+        count_cur.execute("""
+            SELECT COUNT(*)
+            FROM public.movies_name
+        """)
+
+        source_total = count_cur.fetchone()[0]
+
+        count_cur.close()
+
+        # ----------------------------------------------------
+        # 4. READ AND COPY IN BATCHES
+        # ----------------------------------------------------
+
+        insert_query = """
+            INSERT INTO public.movies_name (
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+        """
+
+        verify_query = """
+            SELECT
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            FROM public.movies_name
+            WHERE id = ANY(%s)
+        """
+
+        while True:
+
+            batch = source_cur.fetchmany(batch_size)
+
+            if not batch:
+                break
+
+            # Preserve every original value.
+            destination_cur.executemany(
+                insert_query,
+                batch
+            )
+
+            batch_inserted = destination_cur.rowcount
+
+            if batch_inserted < 0:
+                batch_inserted = 0
+
+            inserted_count += batch_inserted
+
+            # ------------------------------------------------
+            # 5. VERIFY EVERY ROW IN THIS BATCH
+            # ------------------------------------------------
+
+            batch_ids = [
+                row[0]
+                for row in batch
+            ]
+
+            destination_cur.execute(
+                verify_query,
+                (batch_ids,)
+            )
+
+            destination_rows = {
+                row[0]: row
+                for row in destination_cur.fetchall()
+            }
+
+            for original_row in batch:
+
+                original_id = original_row[0]
+
+                saved_row = destination_rows.get(
+                    original_id
+                )
+
+                if saved_row is None:
+
+                    raise RuntimeError(
+                        "BACKUP VERIFICATION FAILED: "
+                        f"Missing ID {original_id}"
+                    )
+
+                # Compare every column exactly.
+                if tuple(saved_row) != tuple(original_row):
+
+                    raise RuntimeError(
+                        "BACKUP DATA MISMATCH: "
+                        f"ID {original_id}. "
+                        "Existing BACK DB row was NOT overwritten."
+                    )
+
+            copied_count += len(batch)
+
+            already_existing_count = (
+                copied_count - inserted_count
+            )
+
+            print(
+                "MOVIES_NAME BACKUP PROGRESS:",
+                copied_count,
+                "/",
+                source_total,
+                "| INSERTED:",
+                inserted_count,
+                "| ALREADY EXISTING:",
+                already_existing_count
+            )
+
+        # ----------------------------------------------------
+        # 6. FINAL ROW COUNT CHECK
+        # ----------------------------------------------------
+
+        destination_cur.execute("""
+            SELECT COUNT(*)
+            FROM public.movies_name
+        """)
+
+        destination_total = destination_cur.fetchone()[0]
+
+        if copied_count != source_total:
+
+            raise RuntimeError(
+                "SOURCE ROW COUNT MISMATCH: "
+                f"Read {copied_count}, expected {source_total}."
+            )
+
+        # All source rows must now be present in BACK DB.
+        # Destination may contain older additional rows.
+        if destination_total < source_total:
+
+            raise RuntimeError(
+                "BACK DB ROW COUNT IS LESS THAN SOURCE."
+            )
+
+        # ----------------------------------------------------
+        # 7. UPDATE SERIAL SEQUENCE SAFELY
+        # ----------------------------------------------------
+
+        destination_cur.execute("""
+            SELECT pg_get_serial_sequence(
+                'public.movies_name',
+                'id'
+            )
+        """)
+
+        sequence_name = destination_cur.fetchone()[0]
+
+        if sequence_name:
+
+            destination_cur.execute("""
+                SELECT MAX(id)
+                FROM public.movies_name
+            """)
+
+            max_id = destination_cur.fetchone()[0]
+
+            if max_id is not None:
+
+                destination_cur.execute(
+                    """
+                    SELECT setval(
+                        %s::regclass,
+                        %s,
+                        TRUE
+                    )
+                    """,
+                    (sequence_name, max_id)
+                )
+
+        # ----------------------------------------------------
+        # 8. COMMIT ONLY AFTER ALL VERIFICATIONS
+        # ----------------------------------------------------
+
+        destination_conn.commit()
+
+        source_conn.rollback()
+
+        print(
+            "========================================"
+        )
+
+        print(
+            "MOVIES_NAME BACKUP SUCCESSFUL"
+        )
+
+        print(
+            "ALL CHAT ROWS:",
+            source_total
+        )
+
+        print(
+            "BACK DB ROWS:",
+            destination_total
+        )
+
+        print(
+            "NEW ROWS INSERTED:",
+            inserted_count
+        )
+
+        print(
+            "ALREADY EXISTING:",
+            already_existing_count
+        )
+
+        print(
+            "VERIFIED ROWS:",
+            copied_count
+        )
+
+        print(
+            "========================================"
+        )
+
+        # ----------------------------------------------------
+        # 9. ADMIN SUCCESS MESSAGE
+        # ----------------------------------------------------
+
+        try:
+
+            bot.send_message(
+                ADMIN_ID,
+                "✅ MOVIES_NAME BACKUP COMPLETED.\n\n"
+                f"ALL CHAT ROWS: {source_total}\n"
+                f"BACK DB ROWS: {destination_total}\n"
+                f"NEW ROWS INSERTED: {inserted_count}\n"
+                f"ALREADY EXISTING: {already_existing_count}\n"
+                f"VERIFIED ROWS: {copied_count}\n\n"
+                "✅ All source rows verified.\n"
+                "✅ Existing BACK DB rows preserved.\n"
+                "✅ No rows deleted or overwritten."
+            )
+
+        except Exception as notify_error:
+
+            print(
+                "MOVIES_NAME ADMIN NOTIFICATION ERROR:",
+                repr(notify_error)
+            )
+
+    except Exception as e:
+
+        if destination_conn:
+            destination_conn.rollback()
+
+        print(
+            "MOVIES_NAME BACKUP ERROR:",
+            repr(e)
+        )
+
+        try:
+
+            bot.send_message(
+                ADMIN_ID,
+                "❌ MOVIES_NAME BACKUP FAILED.\n\n"
+                + repr(e)
+                + "\n\n"
+                "BACKUP TRANSACTION ROLLED BACK.\n"
+                "Existing BACK DB rows were not deleted."
+            )
+
+        except Exception as notify_error:
+
+            print(
+                "MOVIES_NAME ERROR NOTIFICATION FAILED:",
+                repr(notify_error)
+            )
+
+    finally:
+
+        if source_cur:
+            source_cur.close()
+
+        if destination_cur:
+            destination_cur.close()
+
+        if source_conn:
+            source_conn.close()
+
+        if destination_conn:
+            destination_conn.close()
+
+
+# ============================================================
+# START AUTOMATICALLY IN BACKGROUND
+# CALL ONCE WHEN BOT STARTS
+# ============================================================
+
+def start_movies_name_auto_backup():
+
+    backup_thread = threading.Thread(
+        target=backup_movies_name_to_back_db,
+        daemon=True,
+        name="MOVIES_NAME_BACKUP"
+    )
+
+    backup_thread.start()
+
+
+start_movies_name_auto_backup()
+
+# ============================================================
+# END MOVIES_NAME AUTO BACKUP
+# ============================================================
+
 
 
 
@@ -3643,15 +4523,16 @@ def telegram_webhook():
 
 
 
+
 # ============================================================
 # MOVIE ORIGINAL NAME RECOGNITION SYSTEM
-# COMPLETE CORRECTED VERSION
+# COMPLETE VERSION - BACK DATABASE
 #
 # MAIN DATABASE (READ ONLY):
 #   items
 #   series
 #
-# ALL CHAT DATABASE (WRITE ONLY):
+# BACK DATABASE (WRITE ONLY):
 #   movies_name
 #
 # POSTER RELATION:
@@ -3659,6 +4540,7 @@ def telegram_webhook():
 #
 # NO ALTER TABLE
 # NO INSERT / UPDATE / DELETE IN MAIN DATABASE
+# NO ALL CHAT DATABASE
 # NO CHANGE TO ADD MOVIE
 # NO CHANGE TO FILM UPDATER
 # NO ORDER_ITEMS MODIFICATION
@@ -3683,9 +4565,9 @@ from telebot.types import (
 # ADMINS
 # MOVIES_NAME
 # get_conn()
-# get_all_chat_db_conn()
+# get_back_db_conn()
 #
-# movies_name table:
+# BACK DB movies_name table:
 # group_key
 # original_title
 # release_year
@@ -4059,6 +4941,9 @@ def movies_name_find_candidates(admin_title):
 # ============================================================
 # SAVE / UPDATE MOVIES_NAME
 #
+# IMPORTANT:
+# ALL WRITING NOW GOES TO BACK DATABASE.
+#
 # INSERT:
 #   ONLY WHEN UPDATE IS ABSENT
 #   EXISTING RECORD IS REJECTED
@@ -4083,7 +4968,17 @@ def movies_name_save(
 
     try:
 
-        conn = get_all_chat_db_conn()
+        # BACK DATABASE ONLY.
+        # ALL CHAT DATABASE IS NO LONGER USED HERE.
+
+        conn = get_back_db_conn()
+
+        if conn is None:
+
+            raise RuntimeError(
+                "BACK DATABASE CONNECTION FAILED"
+            )
+
         cur = conn.cursor()
 
         # ================= UPDATE MODE =================
@@ -4092,7 +4987,7 @@ def movies_name_save(
 
             cur.execute(
                 """
-                UPDATE movies_name
+                UPDATE public.movies_name
 
                 SET
                     original_title = %s,
@@ -4136,7 +5031,7 @@ def movies_name_save(
 
         cur.execute(
             """
-            INSERT INTO movies_name (
+            INSERT INTO public.movies_name (
                 group_key,
                 original_title,
                 release_year,
@@ -4180,7 +5075,7 @@ def movies_name_save(
             conn.rollback()
 
         print(
-            "❌ MOVIES_NAME SAVE ERROR:",
+            "❌ BACK DB MOVIES_NAME SAVE ERROR:",
             repr(e)
         )
 
@@ -4292,30 +5187,54 @@ def movies_name_process_selected(
 
 # ============================================================
 # ERROR REPORT
+#
+# EDIT THE ORIGINAL CHANNEL POST INSTEAD OF
+# SENDING A NEW ERROR MESSAGE EVERY TIME.
+#
+# ORIGINAL CAPTION/TEXT IS PRESERVED.
 # ============================================================
 
 def movies_name_send_error(item, index, reason):
 
     try:
 
-        caption = (
+        original_text = (
+            item.get("text", "") or ""
+        )
+
+        error_text = (
             f"❌ MOVIE ERROR\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"Item: {index}\n\n"
             f"Reason:\n{reason}"
         )
 
-        photo = item.get("photo_file_id")
+        message_id = item.get("message_id")
 
-        if photo:
+        if not message_id:
 
-            bot.send_photo(
+            print(
+                "❌ ERROR REPORT: Original message ID missing:",
+                index
+            )
 
-                MOVIES_NAME,
+            return
 
-                photo,
+        if item.get("photo_file_id"):
 
-                caption=caption,
+            caption = (
+                original_text[:650]
+                + "\n\n"
+                + error_text
+            )
+
+            bot.edit_message_caption(
+
+                caption=caption[:1024],
+
+                chat_id=MOVIES_NAME,
+
+                message_id=message_id,
 
                 parse_mode=None
 
@@ -4323,14 +5242,19 @@ def movies_name_send_error(item, index, reason):
 
         else:
 
-            bot.send_message(
+            text = (
+                original_text[:2500]
+                + "\n\n"
+                + error_text
+            )
 
-                MOVIES_NAME,
+            bot.edit_message_text(
 
-                caption + "\n\n" + item.get(
-                    "text",
-                    ""
-                )[:1500],
+                text[:4096],
+
+                chat_id=MOVIES_NAME,
+
+                message_id=message_id,
 
                 parse_mode=None
 
@@ -4339,7 +5263,7 @@ def movies_name_send_error(item, index, reason):
     except Exception as e:
 
         print(
-            "❌ ERROR REPORT FAILED:",
+            "❌ ERROR REPORT EDIT FAILED:",
             repr(e)
         )
 
@@ -4354,8 +5278,14 @@ def movies_name_update_progress(active):
 
         bot.edit_message_text(
 
-            f"⏳ Work done "
-            f"{active['index']}/{active['total']}",
+            (
+                f"⏳ Work done "
+                f"{active['index']}/{active['total']}\n"
+                f"✅ Successful: {active['successful']}\n"
+                f"🆕 Inserted: {active['inserted']}\n"
+                f"🔄 Updated: {active['updated']}\n"
+                f"❌ Failed: {active['failed']}"
+            ),
 
             MOVIES_NAME,
 
@@ -4498,7 +5428,7 @@ def movies_name_show_candidate(active):
                         old_message_id
                     )
 
-                except:
+                except Exception:
                     pass
 
         msg = bot.send_photo(
@@ -4545,7 +5475,7 @@ def movies_name_show_candidate(active):
 
                 return
 
-            except:
+            except Exception:
                 pass
 
         msg = bot.send_message(
@@ -4565,6 +5495,9 @@ def movies_name_show_candidate(active):
 
 # ============================================================
 # FINISH BATCH
+#
+# EDIT EXISTING PROGRESS MESSAGE.
+# DO NOT SEND ANOTHER FINAL MESSAGE.
 # ============================================================
 
 def movies_name_finish_batch(token):
@@ -4578,20 +5511,24 @@ def movies_name_finish_batch(token):
 
     try:
 
-        bot.send_message(
+        final_text = (
+            "🏁 MOVIES BATCH COMPLETED\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📦 Total: {active['total']}\n"
+            f"✅ Successful: {active['successful']}\n"
+            f"🆕 New records: {active['inserted']}\n"
+            f"🔄 Updated records: {active['updated']}\n"
+            f"❌ Failed: {active['failed']}\n\n"
+            "All items have been processed."
+        )
+
+        bot.edit_message_text(
+
+            final_text,
 
             MOVIES_NAME,
 
-            (
-                "🏁 MOVIES BATCH COMPLETED\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"📦 Total: {active['total']}\n"
-                f"✅ Successful: {active['successful']}\n"
-                f"🆕 New records: {active['inserted']}\n"
-                f"🔄 Updated records: {active['updated']}\n"
-                f"❌ Failed: {active['failed']}\n\n"
-                "All items have been processed."
-            ),
+            active["progress_message_id"],
 
             parse_mode=None
 
@@ -4600,7 +5537,7 @@ def movies_name_finish_batch(token):
     except Exception as e:
 
         print(
-            "❌ FINAL REPORT ERROR:",
+            "❌ FINAL REPORT EDIT ERROR:",
             repr(e)
         )
 
@@ -4874,9 +5811,7 @@ def movies_name_cancel_batch(token):
 
     try:
 
-        bot.send_message(
-
-            MOVIES_NAME,
+        bot.edit_message_text(
 
             (
                 "🚫 MOVIES BATCH CANCELLED\n"
@@ -4886,6 +5821,10 @@ def movies_name_cancel_batch(token):
                 "No further processing will continue."
             ),
 
+            MOVIES_NAME,
+
+            active["progress_message_id"],
+
             parse_mode=None
 
         )
@@ -4893,7 +5832,7 @@ def movies_name_cancel_batch(token):
     except Exception as e:
 
         print(
-            "❌ CANCEL MESSAGE ERROR:",
+            "❌ CANCEL MESSAGE EDIT ERROR:",
             repr(e)
         )
 
@@ -5200,7 +6139,7 @@ def movies_name_selection_callback(c):
 
             )
 
-        except:
+        except Exception:
             pass
 
 
@@ -5394,12 +6333,10 @@ def movies_name_channel_handler(m):
             repr(e)
         )
 
+
 # ============================================================
 # END OF MOVIE ORIGINAL NAME SYSTEM
 # ============================================================
-
-
-
 
 
 
@@ -20563,6 +21500,7 @@ def receive_hausa_titles(m):
 
 
 
+
 # ===============================
 # FINALIZE (UPLOAD + DB) WITH PREFIX CASHBACK (C200) - PRESERVE SPACES
 # + AUTOMATIC ORIGINAL MOVIE NAME REGISTRATION
@@ -20648,7 +21586,8 @@ def series_save_original_movie_name(group_key, caption):
 
     try:
 
-        conn = get_all_chat_db_conn()
+        # BACK DATABASE ONLY
+        conn = get_back_db_conn()
         cur = conn.cursor()
 
         cur.execute(
