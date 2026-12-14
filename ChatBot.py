@@ -1707,11 +1707,14 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # ============================================================
 # BACK DB AUTO TABLE + COLUMN BUILDER
 # ALL CHAT DB -> BACK DB
-# SAFE CONNECTION + AUTO SCHEMA BUILDER
+# SAFE URL CLEANING + AUTO SCHEMA BUILDER
 # ============================================================
 
 import threading
 import psycopg2
+import re
+
+from urllib.parse import urlsplit, urlunsplit
 from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 
@@ -1721,36 +1724,180 @@ BACK_SCHEMA_BUILD_LOCK = threading.Lock()
 
 
 # ============================================================
-# BUILDER-ONLY ALL CHAT CONNECTION
-# DOES NOT CHANGE YOUR ORIGINAL DB CONNECTION FUNCTIONS
+# CUSTOM ERRORS
+# ============================================================
+
+class BackDBSourceError(Exception):
+    """ALL CHAT DB connection or reading error."""
+    pass
+
+
+class BackDBDestinationError(Exception):
+    """BACK DB connection or writing error."""
+    pass
+
+
+# ============================================================
+# CLEAN ALL CHAT DATABASE URL
+# BUILDER ONLY - DOES NOT CHANGE ORIGINAL CONNECTION BLOCK
+# ============================================================
+
+def back_db_clean_all_chat_url():
+
+    raw_url = ALL_CHAT_DATABASE_URL
+
+    if not raw_url:
+        raise BackDBSourceError(
+            "ALL_CHAT_DATABASE_URL is empty."
+        )
+
+    raw_url = str(raw_url).strip()
+
+    try:
+
+        parts = urlsplit(raw_url)
+
+        # Clean database path only.
+        # Do not alter username, password or query parameters.
+        database_path = parts.path
+
+        # Remove actual newline characters.
+        database_path = (
+            database_path
+            .replace("\n", "")
+            .replace("\r", "")
+        )
+
+        # Remove literal escaped newline characters
+        # from the END of the database name.
+        while (
+            database_path.endswith("\\n")
+            or database_path.endswith("\\r")
+        ):
+            database_path = database_path[:-2]
+
+        # Handle URL-encoded newline at the end.
+        database_path = re.sub(
+            r"%(?:5c)?(?:6e|72)$",
+            "",
+            database_path,
+            flags=re.IGNORECASE
+        )
+
+        database_path = database_path.rstrip()
+
+        cleaned_url = urlunsplit((
+            parts.scheme,
+            parts.netloc,
+            database_path,
+            parts.query,
+            parts.fragment
+        ))
+
+        if not parts.scheme or not parts.netloc or not database_path:
+            raise ValueError("Invalid PostgreSQL URL structure.")
+
+        return cleaned_url
+
+    except Exception as e:
+
+        raise BackDBSourceError(
+            "Could not clean ALL_CHAT_DATABASE_URL: "
+            + repr(e)
+        )
+
+
+# ============================================================
+# BUILDER-ONLY ALL CHAT DB CONNECTION
 # ============================================================
 
 def back_db_builder_get_all_chat_conn():
 
-    url = ALL_CHAT_DATABASE_URL
+    try:
 
-    if not url:
-        raise RuntimeError("ALL_CHAT_DATABASE_URL is empty")
+        cleaned_url = back_db_clean_all_chat_url()
 
-    # Remove accidental whitespace/newlines at the end.
-    url = str(url).strip()
+        conn = psycopg2.connect(
+            cleaned_url,
+            connect_timeout=15,
+            sslmode="require"
+        )
 
-    # Also remove literal escaped newline characters at the end.
-    while url.endswith(r"\n") or url.endswith(r"\r"):
-        url = url[:-2].rstrip()
+        conn.autocommit = False
 
-    if not url:
-        raise RuntimeError("ALL_CHAT_DATABASE_URL is invalid")
+        return conn
 
-    return psycopg2.connect(
-        url,
-        connect_timeout=15,
-        sslmode="require"
-    )
+    except Exception as e:
+
+        raise BackDBSourceError(
+            "ALL CHAT DB connection failed: "
+            + repr(e)
+        )
 
 
 # ============================================================
-# GET ALL TABLES
+# BACK DB CONNECTION FOR BUILDER
+# ORIGINAL get_back_db_conn() REMAINS UNCHANGED
+# ============================================================
+
+def back_db_builder_get_back_conn():
+
+    try:
+
+        conn = get_back_db_conn()
+
+        if conn is None:
+            raise RuntimeError(
+                "get_back_db_conn() returned None."
+            )
+
+        return conn
+
+    except Exception as e:
+
+        raise BackDBDestinationError(
+            "BACK DB connection failed: "
+            + repr(e)
+        )
+
+
+# ============================================================
+# TEST ALL CHAT DB CONNECTION
+# ============================================================
+
+def back_db_test_all_chat_connection():
+
+    conn = None
+    cur = None
+
+    try:
+
+        conn = back_db_builder_get_all_chat_conn()
+        cur = conn.cursor()
+
+        cur.execute("SELECT current_database()")
+        database_name = cur.fetchone()[0]
+
+        return database_name
+
+    except Exception as e:
+
+        raise BackDBSourceError(
+            "ALL CHAT DB connection test failed: "
+            + repr(e)
+        )
+
+    finally:
+
+        if cur:
+            cur.close()
+
+        if conn:
+            conn.close()
+
+
+# ============================================================
+# GET ALL TABLES FROM ALL CHAT DB
 # ============================================================
 
 def back_db_get_all_tables():
@@ -1759,8 +1906,12 @@ def back_db_get_all_tables():
     cur = None
 
     try:
+
         conn = back_db_builder_get_all_chat_conn()
-        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur = conn.cursor(
+            cursor_factory=RealDictCursor
+        )
 
         cur.execute("""
             SELECT
@@ -1781,15 +1932,24 @@ def back_db_get_all_tables():
 
         return cur.fetchall()
 
+    except Exception as e:
+
+        raise BackDBSourceError(
+            "Could not read ALL CHAT DB tables: "
+            + repr(e)
+        )
+
     finally:
+
         if cur:
             cur.close()
+
         if conn:
             conn.close()
 
 
 # ============================================================
-# GET TABLE COLUMNS
+# GET ALL COLUMNS FROM A TABLE
 # ============================================================
 
 def back_db_get_table_columns(schema_name, table_name):
@@ -1798,43 +1958,67 @@ def back_db_get_table_columns(schema_name, table_name):
     cur = None
 
     try:
+
         conn = back_db_builder_get_all_chat_conn()
-        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur = conn.cursor(
+            cursor_factory=RealDictCursor
+        )
 
         cur.execute("""
             SELECT
                 a.attname AS column_name,
+
                 pg_catalog.format_type(
                     a.atttypid,
                     a.atttypmod
                 ) AS column_type,
+
                 a.attnotnull AS is_not_null,
+
                 a.attidentity AS identity_type,
+
                 a.attgenerated AS generated_type,
+
                 pg_catalog.pg_get_expr(
                     ad.adbin,
                     ad.adrelid
                 ) AS column_default
+
             FROM pg_attribute a
+
             JOIN pg_class c
                 ON c.oid = a.attrelid
+
             JOIN pg_namespace n
                 ON n.oid = c.relnamespace
+
             LEFT JOIN pg_attrdef ad
                 ON ad.adrelid = c.oid
                AND ad.adnum = a.attnum
+
             WHERE n.nspname = %s
               AND c.relname = %s
               AND a.attnum > 0
               AND NOT a.attisdropped
+
             ORDER BY a.attnum
         """, (schema_name, table_name))
 
         return cur.fetchall()
 
+    except Exception as e:
+
+        raise BackDBSourceError(
+            f"Could not read columns from "
+            f"{schema_name}.{table_name}: {repr(e)}"
+        )
+
     finally:
+
         if cur:
             cur.close()
+
         if conn:
             conn.close()
 
@@ -1852,6 +2036,7 @@ def back_db_get_existing_columns(
     cur = conn.cursor()
 
     try:
+
         cur.execute("""
             SELECT column_name
             FROM information_schema.columns
@@ -1865,6 +2050,7 @@ def back_db_get_existing_columns(
         }
 
     finally:
+
         cur.close()
 
 
@@ -1888,6 +2074,7 @@ def back_db_build_column_definition(column):
         sql.SQL(col_type)
     ]
 
+    # Identity column
     if identity_type == "a":
 
         definition.append(
@@ -1900,15 +2087,18 @@ def back_db_build_column_definition(column):
             sql.SQL(" GENERATED BY DEFAULT AS IDENTITY")
         )
 
+    # Generated column
     elif generated_type:
 
         if default_value:
+
             definition.extend([
                 sql.SQL(" GENERATED ALWAYS AS ("),
                 sql.SQL(default_value),
                 sql.SQL(") STORED")
             ])
 
+    # Normal default
     elif default_value:
 
         if default_value.strip().lower().startswith("nextval("):
@@ -1925,7 +2115,10 @@ def back_db_build_column_definition(column):
             ])
 
     if not_null:
-        definition.append(sql.SQL(" NOT NULL"))
+
+        definition.append(
+            sql.SQL(" NOT NULL")
+        )
 
     return sql.Composed(definition)
 
@@ -1944,19 +2137,20 @@ def back_db_create_or_update_table(
     cur = None
 
     try:
-        conn = get_back_db_conn()
 
-        if conn is None:
-            raise RuntimeError("BACK DB connection returned None")
-
+        conn = back_db_builder_get_back_conn()
         cur = conn.cursor()
 
+        # Create schema if missing.
         cur.execute(
-            sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
+            sql.SQL(
+                "CREATE SCHEMA IF NOT EXISTS {}"
+            ).format(
                 sql.Identifier(schema_name)
             )
         )
 
+        # Check table.
         cur.execute("""
             SELECT EXISTS (
                 SELECT 1
@@ -1968,12 +2162,21 @@ def back_db_create_or_update_table(
 
         table_exists = cur.fetchone()[0]
 
+        # ----------------------------------------------------
+        # CREATE MISSING TABLE
+        # ----------------------------------------------------
+
         if not table_exists:
 
             definitions = [
                 back_db_build_column_definition(col)
                 for col in columns
             ]
+
+            if not definitions:
+                raise RuntimeError(
+                    f"No columns found for {schema_name}.{table_name}"
+                )
 
             create_query = sql.SQL(
                 "CREATE TABLE {}.{} ({})"
@@ -1984,6 +2187,7 @@ def back_db_create_or_update_table(
             )
 
             cur.execute(create_query)
+
             conn.commit()
 
             return {
@@ -1993,6 +2197,10 @@ def back_db_create_or_update_table(
                     for col in columns
                 ]
             }
+
+        # ----------------------------------------------------
+        # EXISTING TABLE: ADD ONLY MISSING COLUMNS
+        # ----------------------------------------------------
 
         existing_columns = back_db_get_existing_columns(
             conn,
@@ -2032,14 +2240,21 @@ def back_db_create_or_update_table(
             "added_columns": added_columns
         }
 
-    except Exception:
+    except Exception as e:
+
         if conn:
             conn.rollback()
-        raise
+
+        raise BackDBDestinationError(
+            f"BACK DB could not build "
+            f"{schema_name}.{table_name}: {repr(e)}"
+        )
 
     finally:
+
         if cur:
             cur.close()
+
         if conn:
             conn.close()
 
@@ -2053,7 +2268,11 @@ def back_db_send_progress(text, message=None):
     try:
 
         if message is None:
-            return bot.send_message(ADMIN_ID, text)
+
+            return bot.send_message(
+                ADMIN_ID,
+                text
+            )
 
         bot.edit_message_text(
             text,
@@ -2100,30 +2319,22 @@ def back_db_auto_schema_builder():
         )
 
         # ----------------------------------------------------
-        # CONNECTION CHECK FIRST
-        # If this fails, STOP BEFORE TABLE LOOP.
-        # No repeated error messages for every table.
+        # STEP 1: TEST ALL CHAT DB FIRST
         # ----------------------------------------------------
 
-        test_conn = None
+        database_name = back_db_test_all_chat_connection()
 
-        try:
-            test_conn = back_db_builder_get_all_chat_conn()
-
-            test_cur = test_conn.cursor()
-            test_cur.execute("SELECT 1")
-            test_cur.fetchone()
-            test_cur.close()
-
-        finally:
-            if test_conn:
-                test_conn.close()
+        print(
+            "BACK DB BUILDER CONNECTED TO ALL CHAT DB:",
+            database_name
+        )
 
         # ----------------------------------------------------
-        # GET TABLE LIST
+        # STEP 2: GET TABLE LIST
         # ----------------------------------------------------
 
         tables = back_db_get_all_tables()
+
         total_tables = len(tables)
 
         bot.send_message(
@@ -2132,7 +2343,7 @@ def back_db_auto_schema_builder():
         )
 
         # ----------------------------------------------------
-        # PROCESS TABLES
+        # STEP 3: PROCESS TABLES
         # ----------------------------------------------------
 
         for index, table in enumerate(tables, start=1):
@@ -2149,13 +2360,13 @@ def back_db_auto_schema_builder():
 
             try:
 
-                # Read columns from ALL CHAT DB.
+                # Read source columns.
                 columns = back_db_get_table_columns(
                     schema_name,
                     table_name
                 )
 
-                # Create missing table / add missing columns.
+                # Build destination table/columns.
                 result = back_db_create_or_update_table(
                     schema_name,
                     table_name,
@@ -2181,9 +2392,11 @@ def back_db_auto_schema_builder():
                     )
 
                     if column["identity_type"]:
+
                         report += "   IDENTITY: YES\n"
 
                     elif column["generated_type"]:
+
                         report += "   GENERATED: YES\n"
 
                     report += "\n"
@@ -2214,17 +2427,29 @@ def back_db_auto_schema_builder():
 
                 completed_tables += 1
 
-            except psycopg2.OperationalError as table_error:
+            except BackDBSourceError:
 
-                # A connection failure is not a table error.
-                # Stop the entire process instead of repeating
-                # the same connection error for every table.
+                # ALL CHAT DB failed.
+                # Stop immediately; do not continue table loop.
+                raise
 
-                raise RuntimeError(
-                    f"ALL CHAT DB connection failed while "
-                    f"processing {schema_name}.{table_name}: "
+            except BackDBDestinationError as table_error:
+
+                # BACK DB table-specific error.
+                # Record it and continue other tables.
+                failed_tables.append(
+                    f"{schema_name}.{table_name}: "
                     f"{repr(table_error)}"
-                ) from table_error
+                )
+
+                print(
+                    "BACK DB DESTINATION TABLE ERROR:",
+                    schema_name,
+                    table_name,
+                    repr(table_error)
+                )
+
+                continue
 
             except Exception as table_error:
 
@@ -2234,18 +2459,16 @@ def back_db_auto_schema_builder():
                 )
 
                 print(
-                    "BACK DB TABLE BUILD ERROR:",
+                    "BACK DB TABLE ERROR:",
                     schema_name,
                     table_name,
                     repr(table_error)
                 )
 
-                # Keep processing other tables if this is
-                # a genuine table/schema-specific error.
                 continue
 
         # ----------------------------------------------------
-        # FINAL REPORT
+        # STEP 4: FINAL REPORT
         # ----------------------------------------------------
 
         final_report = (
@@ -2264,6 +2487,7 @@ def back_db_auto_schema_builder():
             )
 
             if len(failed_tables) > 20:
+
                 final_report += (
                     f"\n...and {len(failed_tables) - 20} more."
                 )
@@ -2272,6 +2496,31 @@ def back_db_auto_schema_builder():
             ADMIN_ID,
             final_report
         )
+
+    except BackDBSourceError as e:
+
+        print(
+            "BACK DB BUILDER ALL CHAT ERROR:",
+            repr(e)
+        )
+
+        try:
+
+            bot.send_message(
+                ADMIN_ID,
+                "❌ ALL CHAT DB CONNECTION ERROR.\n\n"
+                + repr(e)
+                + "\n\n"
+                "Builder stopped safely.\n"
+                "No repeated table errors were sent."
+            )
+
+        except Exception as notify_error:
+
+            print(
+                "BACK DB ADMIN NOTIFICATION ERROR:",
+                repr(notify_error)
+            )
 
     except Exception as e:
 
@@ -2284,12 +2533,8 @@ def back_db_auto_schema_builder():
 
             bot.send_message(
                 ADMIN_ID,
-                "❌ BACK DB BUILDER STOPPED.\n\n"
-                "An ALL CHAT DB connection or startup error "
-                "occurred.\n\n"
+                "❌ BACK DB BUILDER ERROR:\n\n"
                 + repr(e)
-                + "\n\n"
-                "No repeated table error messages were sent."
             )
 
         except Exception as notify_error:
@@ -2320,8 +2565,6 @@ start_back_db_auto_schema_builder()
 # ============================================================
 # END BACK DB AUTO BUILDER
 # ============================================================
-
-
 
 
 
