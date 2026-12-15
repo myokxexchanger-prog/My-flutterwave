@@ -1172,6 +1172,63 @@ CREATE TABLE IF NOT EXISTS bot_order_items (
 """)
 
 
+# ================= USER ACCESS CONTROL TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS public.user_access_control (
+    id BIGSERIAL PRIMARY KEY,
+    control_type TEXT NOT NULL,
+    user_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    restriction_type TEXT,
+    blocked_until TIMESTAMPTZ,
+    reason TEXT,
+    bot_mode TEXT DEFAULT 'ON',
+    response_mode TEXT DEFAULT 'NOTIFY',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+
+    CONSTRAINT user_access_control_type_check
+    CHECK (control_type IN ('USER', 'GLOBAL')),
+
+    CONSTRAINT user_access_control_status_check
+    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+
+    CONSTRAINT user_access_control_restriction_check
+    CHECK (
+        restriction_type IS NULL
+        OR restriction_type IN ('TEMPORARY', 'PERMANENT')
+    ),
+
+    CONSTRAINT user_access_control_bot_mode_check
+    CHECK (bot_mode IN ('ON', 'OFF')),
+
+    CONSTRAINT user_access_control_response_check
+    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+)
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_global_unique
+ON public.user_access_control (control_type)
+WHERE control_type = 'GLOBAL'
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_user_unique
+ON public.user_access_control (user_id)
+WHERE control_type = 'USER'
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS
+user_access_control_blocked_until_idx
+ON public.user_access_control (blocked_until)
+""")
+
+
 # ================= SAVE ALL CHAT TABLES =================
 
 chat_conn.commit()
@@ -1608,6 +1665,66 @@ try:
     ON apis (disabled_at)
     WHERE status = 'OFF'
     """)
+
+
+
+
+# ================= USER ACCESS CONTROL TABLE =================
+
+back_cur.execute("""
+CREATE TABLE IF NOT EXISTS public.user_access_control (
+    id BIGSERIAL PRIMARY KEY,
+    control_type TEXT NOT NULL,
+    user_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    restriction_type TEXT,
+    blocked_until TIMESTAMPTZ,
+    reason TEXT,
+    bot_mode TEXT DEFAULT 'ON',
+    response_mode TEXT DEFAULT 'NOTIFY',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+
+    CONSTRAINT user_access_control_type_check
+    CHECK (control_type IN ('USER', 'GLOBAL')),
+
+    CONSTRAINT user_access_control_status_check
+    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+
+    CONSTRAINT user_access_control_restriction_check
+    CHECK (
+        restriction_type IS NULL
+        OR restriction_type IN ('TEMPORARY', 'PERMANENT')
+    ),
+
+    CONSTRAINT user_access_control_bot_mode_check
+    CHECK (bot_mode IN ('ON', 'OFF')),
+
+    CONSTRAINT user_access_control_response_check
+    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+)
+""")
+
+back_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_global_unique
+ON public.user_access_control (control_type)
+WHERE control_type = 'GLOBAL'
+""")
+
+back_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_user_unique
+ON public.user_access_control (user_id)
+WHERE control_type = 'USER'
+""")
+
+back_cur.execute("""
+CREATE INDEX IF NOT EXISTS
+user_access_control_blocked_until_idx
+ON public.user_access_control (blocked_until)
+""")
+
 
     # ========================================================
     # SAVE ALL BACK DB TABLES
@@ -2139,8 +2256,8 @@ FLW_BASE = "https://api.flutterwave.com/v3"
 
 
 
-BACKUP_HOUR = 0
-BACKUP_MINS = 4
+BACKUP_HOUR = 10
+BACKUP_MINS = 0
 
 BACKUP_REPORT_GROUP_ID = -1005751862374
 
@@ -6768,6 +6885,7 @@ start_backup_auto_on_import()
 
 
 
+
 # ============================================================
 # ALG AITA BOT — SINGLE COMBINED MODULE
 # SECTION 1: BOT 1 PRIVATE VIDEO RECEIVER SYSTEM
@@ -6806,6 +6924,403 @@ CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_ADMIN_ID = int(ADMIN_ID)
 
 _CLIP_LINK_LOCK = threading.RLock()
+
+
+# ============================================================
+# ADMIN USER ACCESS CONTROL — ALL CHAT DB ONLY
+# ============================================================
+
+USER_ACCESS_WARNING_TEXT = (
+    "Yi hakuri, An dakatar dakai da karbar hoto ko video \n"
+    "Dalili👇\n"
+    "KA KARYA WASU DOKOKI \n"
+    "1: Banda turo bidiyo ko hoto na BATSA\n"
+    "2: Karka turo hoto da yake dauke da hotunan fina finai dayawa\n"
+    "NI BA MUTUM BANE, YANA KAWO MIN CUNKOSO \n\n"
+    "Daga sanda na gano wani hulda mara kyau nakan dakatar da mutum na wasu lokuta kafin na bude shi\n\n"
+    "DAN ALLAH KA KIYAYE \n"
+    "KASAN ME ZAKA TURO A LOKACI NA GABA"
+)
+
+_USER_ACCESS_TABLE_READY = False
+_USER_ACCESS_TABLE_LOCK = threading.RLock()
+
+
+def user_access_ensure_all_chat_schema():
+    """Create/upgrade access-control metadata in All Chat DB only."""
+    global _USER_ACCESS_TABLE_READY
+    if _USER_ACCESS_TABLE_READY:
+        return
+    with _USER_ACCESS_TABLE_LOCK:
+        if _USER_ACCESS_TABLE_READY:
+            return
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS public.user_access_control (
+                    id BIGSERIAL PRIMARY KEY,
+                    control_type TEXT NOT NULL,
+                    user_id BIGINT,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    restriction_type TEXT,
+                    blocked_until TIMESTAMPTZ,
+                    reason TEXT,
+                    bot_mode TEXT DEFAULT 'ON',
+                    response_mode TEXT DEFAULT 'NOTIFY',
+                    user_name TEXT,
+                    username TEXT,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ DEFAULT NOW(),
+                    CONSTRAINT user_access_control_type_check
+                    CHECK (control_type IN ('USER', 'GLOBAL')),
+                    CONSTRAINT user_access_control_status_check
+                    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+                    CONSTRAINT user_access_control_restriction_check
+                    CHECK (restriction_type IS NULL OR restriction_type IN ('TEMPORARY', 'PERMANENT')),
+                    CONSTRAINT user_access_control_bot_mode_check
+                    CHECK (bot_mode IN ('ON', 'OFF')),
+                    CONSTRAINT user_access_control_response_check
+                    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+                )
+            """)
+            cur.execute("""
+                ALTER TABLE public.user_access_control
+                ADD COLUMN IF NOT EXISTS user_name TEXT
+            """)
+            cur.execute("""
+                ALTER TABLE public.user_access_control
+                ADD COLUMN IF NOT EXISTS username TEXT
+            """)
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS user_access_control_global_unique
+                ON public.user_access_control (control_type)
+                WHERE control_type = 'GLOBAL'
+            """)
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS user_access_control_user_unique
+                ON public.user_access_control (user_id)
+                WHERE control_type = 'USER'
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS user_access_control_blocked_until_idx
+                ON public.user_access_control (blocked_until)
+            """)
+            conn.commit()
+            _USER_ACCESS_TABLE_READY = True
+        except Exception:
+            conn.rollback()
+            logging.exception("USER ACCESS CONTROL SCHEMA CHECK FAILED")
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+
+def user_access_admin_only(message):
+    return bool(
+        message and message.from_user
+        and int(message.from_user.id) == int(CLIP_ADMIN_ID)
+    )
+
+
+def user_access_get_user_details(cur, user_id):
+    cur.execute("""
+        SELECT
+            COALESCE(NULLIF(BTRIM(CONCAT_WS(' ', first_name, last_name)), ''), 'Unknown') AS user_name,
+            COALESCE(username, '') AS username
+        FROM public.customers
+        WHERE user_id=%s
+        LIMIT 1
+    """, (int(user_id),))
+    row = cur.fetchone()
+    if row and (row[0] or row[1]):
+        return str(row[0] or "Unknown"), str(row[1] or "")
+    try:
+        telegram_chat = bot.get_chat(int(user_id))
+        first_name = str(getattr(telegram_chat, "first_name", "") or "").strip()
+        last_name = str(getattr(telegram_chat, "last_name", "") or "").strip()
+        full_name = " ".join(x for x in (first_name, last_name) if x) or "Unknown"
+        username = str(getattr(telegram_chat, "username", "") or "")
+        return full_name, username
+    except Exception:
+        return (str(row[0] or "Unknown"), str(row[1] or "")) if row else ("Unknown", "")
+
+
+def user_access_set_user(user_id, status, restriction_type=None,
+                         blocked_until=None, reason=None):
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        user_name, username = user_access_get_user_details(cur, user_id)
+        cur.execute("""
+            INSERT INTO public.user_access_control
+                (control_type, user_id, status, restriction_type,
+                 blocked_until, reason, bot_mode, response_mode,
+                 user_name, username, updated_at)
+            VALUES ('USER', %s, %s, %s, %s, %s, 'ON', 'NOTIFY',
+                    %s, %s, NOW())
+            ON CONFLICT (user_id) WHERE control_type='USER'
+            DO UPDATE SET
+                status=EXCLUDED.status,
+                restriction_type=EXCLUDED.restriction_type,
+                blocked_until=EXCLUDED.blocked_until,
+                reason=EXCLUDED.reason,
+                user_name=EXCLUDED.user_name,
+                username=EXCLUDED.username,
+                updated_at=NOW()
+        """, (
+            int(user_id), status, restriction_type, blocked_until,
+            reason, user_name, username
+        ))
+        conn.commit()
+        return user_name, username
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_set_global(mode):
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO public.user_access_control
+                (control_type, status, bot_mode, response_mode, reason, updated_at)
+            VALUES ('GLOBAL', %s, %s, 'SILENT', NULL, NOW())
+            ON CONFLICT (control_type) WHERE control_type='GLOBAL'
+            DO UPDATE SET
+                status=EXCLUDED.status,
+                bot_mode=EXCLUDED.bot_mode,
+                reason=NULL,
+                updated_at=NOW()
+        """, ('OFF' if mode == 'OFF' else 'ACTIVE', mode))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_check_media(user):
+    """
+    Check only when a private user sends media.
+    Returns: (allowed, temporary_notice).
+    No Back DB access and no background expiry scanner.
+    """
+    user_id = int(user.id)
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT bot_mode
+            FROM public.user_access_control
+            WHERE control_type='GLOBAL'
+            LIMIT 1
+        """)
+        global_row = cur.fetchone()
+        if global_row and str(global_row[0] or 'ON').upper() == 'OFF':
+            conn.commit()
+            return False, False
+
+        cur.execute("""
+            SELECT status, restriction_type, blocked_until
+            FROM public.user_access_control
+            WHERE control_type='USER' AND user_id=%s
+            LIMIT 1
+        """, (user_id,))
+        row = cur.fetchone()
+        if not row:
+            conn.commit()
+            return True, False
+
+        status = str(row[0] or 'ACTIVE').upper()
+        restriction_type = str(row[1] or '').upper()
+        blocked_until = row[2]
+
+        if status != 'BLOCKED':
+            conn.commit()
+            return True, False
+
+        if restriction_type == 'TEMPORARY' and blocked_until is not None:
+            cur.execute("""
+                UPDATE public.user_access_control
+                SET status='ACTIVE', restriction_type=NULL,
+                    blocked_until=NULL, reason=NULL, updated_at=NOW()
+                WHERE control_type='USER' AND user_id=%s
+                  AND status='BLOCKED' AND blocked_until <= NOW()
+            """, (user_id,))
+            if cur.rowcount:
+                conn.commit()
+                return True, False
+            conn.commit()
+            return False, True
+
+        conn.commit()
+        # Permanent block is silent. Unknown/indefinite block is also silent.
+        return False, False
+    except Exception:
+        conn.rollback()
+        logging.exception("USER ACCESS CHECK FAILED — MEDIA HELD SILENTLY user=%s", user_id)
+        return False, False
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_parse_duration(value):
+    match = re.fullmatch(r'\s*(\d+)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\s*', value or '', re.I)
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        return None
+    return amount * (3600 if unit in ('h', 'hr', 'hrs', 'hour', 'hours') else 60)
+
+
+def user_access_command_target(message, command):
+    parts = (message.text or '').strip().split()
+    if command == 'stop':
+        if len(parts) == 3:
+            duration_text, target_text = parts[1], parts[2]
+        elif len(parts) == 2 and message.reply_to_message and message.reply_to_message.from_user:
+            duration_text = parts[1]
+            target_text = str(message.reply_to_message.from_user.id)
+        else:
+            return None, None
+        seconds = user_access_parse_duration(duration_text)
+        if not seconds:
+            return None, None
+        try:
+            target_id = int(target_text)
+        except Exception:
+            return None, None
+        return target_id, seconds
+    if len(parts) == 2:
+        try:
+            return int(parts[1]), None
+        except Exception:
+            return None, None
+    if len(parts) == 1 and message.reply_to_message and message.reply_to_message.from_user:
+        return int(message.reply_to_message.from_user.id), None
+    return None, None
+
+
+@bot.message_handler(commands=['block'])
+def user_access_block_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, _ = user_access_command_target(message, 'block')
+    if not target_id or target_id <= 0:
+        bot.reply_to(message, "Amfani: /block\\nUSER_ID")
+        return
+    try:
+        name, username = user_access_set_user(
+            target_id, 'BLOCKED', 'PERMANENT', None,
+            'Admin permanent block'
+        )
+        bot.reply_to(
+            message,
+            f"🚫 An block user.\\nSuna: {name}\\nUsername: @{username or 'Babu username'}\\nID: {target_id}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /block FAILED")
+        bot.reply_to(message, f"❌ An kasa block user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['unblock'])
+def user_access_unblock_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, _ = user_access_command_target(message, 'unblock')
+    if not target_id or target_id <= 0:
+        bot.reply_to(message, "Amfani: /unblock\\nUSER_ID")
+        return
+    try:
+        name, username = user_access_set_user(
+            target_id, 'ACTIVE', None, None, None
+        )
+        bot.reply_to(
+            message,
+            f"✅ An bude user.\\nSuna: {name}\\nUsername: @{username or 'Babu username'}\\nID: {target_id}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /unblock FAILED")
+        bot.reply_to(message, f"❌ An kasa unblock user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['stop'])
+def user_access_stop_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, seconds = user_access_command_target(message, 'stop')
+    if not target_id or target_id <= 0 or not seconds:
+        bot.reply_to(
+            message,
+            "Amfani:\\n/stop 1h USER_ID\\n/stop 30h USER_ID\\n/stop 20mins USER_ID"
+        )
+        return
+    try:
+        from datetime import timedelta
+        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        name, username = user_access_set_user(
+            target_id, 'BLOCKED', 'TEMPORARY', until,
+            f'Temporary restriction for {seconds} seconds'
+        )
+        bot.reply_to(
+            message,
+            f"⏳ An dakatar da user na {seconds} seconds.\\n"
+            f"Suna: {name}\\nUsername: @{username or 'Babu username'}\\n"
+            f"ID: {target_id}\\n"
+            f"An dakatar: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\\n"
+            f"Za a bude: {until.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /stop FAILED")
+        bot.reply_to(message, f"❌ An kasa dakatar da user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['stopwork'])
+def user_access_stopwork_command(message):
+    if not user_access_admin_only(message):
+        return
+    try:
+        user_access_set_global('OFF')
+        bot.reply_to(message, "🔴 BOT WORK STOPPED. Ba za a karɓi sabon hoto ko video ba.")
+    except Exception as error:
+        logging.exception("ADMIN /stopwork FAILED")
+        bot.reply_to(message, f"❌ An kasa kashe karɓar aiki: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['startwork'])
+def user_access_startwork_command(message):
+    if not user_access_admin_only(message):
+        return
+    try:
+        user_access_set_global('ON')
+        bot.reply_to(message, "🟢 BOT WORK STARTED. An sake buɗe karɓar hoto da video.")
+    except Exception as error:
+        logging.exception("ADMIN /startwork FAILED")
+        bot.reply_to(message, f"❌ An kasa buɗe karɓar aiki: {str(error)[:1000]}")
+
+
 
 
 # ============================================================
@@ -7108,6 +7623,12 @@ _CLIP_VIDEO_CONFIRM_LOCK = threading.RLock()
 def bot1_clip_video_receiver(message):
     video_info = group_clip_get_video(message)
     if not video_info:
+        return
+
+    access_allowed, temporary_notice = user_access_check_media(message.from_user)
+    if not access_allowed:
+        if temporary_notice:
+            bot.reply_to(message, USER_ACCESS_WARNING_TEXT)
         return
 
     if video_info["file_size"] <= 0:
@@ -12845,6 +13366,8 @@ def group_clip_ai_review_receive_text(message):
 
 
 
+
+
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -13632,6 +14155,11 @@ def photo_system_complete_checker(call, task_id, status_text):
 )
 def photo_system_receive_photo(message):
     user = message.from_user
+    access_allowed, temporary_notice = user_access_check_media(user)
+    if not access_allowed:
+        if temporary_notice:
+            bot.reply_to(message, USER_ACCESS_WARNING_TEXT)
+        return
     try:
         if group_clip_pending_count(user.id) >= 10:
             group_clip_send_pending_limit_notice(message)
@@ -14314,6 +14842,7 @@ except Exception:
         "BACK DB AUTOMATIC BACKUP SCHEDULER COULD NOT START. "
         "Check Backupfile.py settings and database URLs."
     )
+
 
 
 
