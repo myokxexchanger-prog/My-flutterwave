@@ -5248,6 +5248,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5268,11 +5269,10 @@ def movies_name_channel_handler(m):
 #   * Do not create/delete/poll tasks. This file is backup-only.
 #
 # INTEGRATION
-#   1. Put this file beside Bot 1, or paste/import it after `bot` exists.
-#   2. Set BACKUP_REPORT_GROUP_ID below.
-#   3. Call start_backup_scheduler(bot, ALL_CHAT_DATABASE_URL, BACK_DB_URL)
-#      once after bot and DB URL settings are ready. If the URLs are already
-#      exported as environment variables, start_backup_scheduler(bot) is enough.
+#   Paste this complete system into ChatBotnew.py at module level, after bot
+#   and both database URL variables are defined, and before bot.polling().
+#   Do not import it as a separate module: the automatic bootstrap reads the
+#   main file's globals. Set BACKUP_REPORT_GROUP_ID in the main settings.
 #
 # REQUIREMENTS
 #   psycopg2, ALL_CHAT_DATABASE_URL, BACK_DB_URL
@@ -5641,8 +5641,8 @@ def _backup_list_tables(source_conn):
             JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE c.relkind IN ('r','p')
               AND n.nspname NOT IN ('pg_catalog','information_schema')
-              AND n.nspname NOT LIKE 'pg_toast%'
-              AND n.nspname NOT LIKE 'pg_temp_%'
+              AND n.nspname NOT LIKE 'pg_toast%%'
+              AND n.nspname NOT LIKE 'pg_temp_%%'
               AND NOT (n.nspname='public' AND c.relname = ANY(%s))
               AND c.relname <> 'movies_name'
             ORDER BY n.nspname,c.relname
@@ -6736,7 +6736,6 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
-
 
 
 
