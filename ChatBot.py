@@ -5249,6 +5249,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5692,6 +5693,27 @@ def _backup_is_auto_column(column_meta):
                  "nextval(" in str(column_meta.get("column_default")).lower()))
 
 
+def _backup_destination_key_is_unique(destination_conn, schema_name, table_name, key_columns):
+    """Verify that a destination key can safely identify one row without a PK constraint."""
+    if not key_columns:
+        return False
+    cur = destination_conn.cursor()
+    try:
+        null_test = sql.SQL(" OR ").join(
+            sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in key_columns
+        )
+        cur.execute(sql.SQL("SELECT 1 FROM {}.{} WHERE {} LIMIT 1").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), null_test))
+        if cur.fetchone():
+            return False
+        group_cols = sql.SQL(",").join(sql.Identifier(col) for col in key_columns)
+        cur.execute(sql.SQL("SELECT 1 FROM {}.{} GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), group_cols))
+        return cur.fetchone() is None
+    finally:
+        cur.close()
+
+
 def _backup_schema_check(source_conn, destination_conn, schema_name, table_name):
     src = _backup_table_columns(source_conn, schema_name, table_name)
     dst = _backup_table_columns(destination_conn, schema_name, table_name)
@@ -5717,7 +5739,34 @@ def _backup_schema_check(source_conn, destination_conn, schema_name, table_name)
         and set(src_names) >= {"order_id", "user_id", "message_id"}
         and (not src_pk or not dst_pk)
     )
-    if missing or extra or type_mismatch or (pk_mismatch and not ledger_pk_compatible):
+    # Some legacy BACK DB tables were created without carrying over the
+    # source PRIMARY KEY. For tables with a configured stable natural key,
+    # allow this specific case: rows are matched/updated by that natural key,
+    # while SERIAL IDs are still archived in the +10000 range via row map.
+    natural_key_columns = {
+        "box_office_movies": ["movie_name_year"],
+        "models": ["model_name"],
+        "apis": ["api_key"],
+        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+    }
+    safe_natural_key_fallback = (
+        bool(src_pk) and not dst_pk
+        and table_name in natural_key_columns
+        and all(col in src_names and col in dst_names
+                for col in natural_key_columns[table_name])
+    )
+    # Older BACK DB tables may have the same PK column(s) and data types but
+    # lack the PRIMARY KEY constraint. Permit this only after proving the
+    # existing destination values are non-NULL and unique. Row identity remains
+    # the source PK and SERIAL archive IDs still use the +10000 mapping.
+    safe_missing_pk_fallback = (
+        bool(src_pk) and not dst_pk
+        and all(col in src_names and col in dst_names for col in src_pk)
+        and _backup_destination_key_is_unique(destination_conn, schema_name,
+                                              table_name, src_pk)
+    )
+    if missing or extra or type_mismatch or (pk_mismatch and not (
+            ledger_pk_compatible or safe_natural_key_fallback or safe_missing_pk_fallback)):
         raise BackupSchemaError(
             f"Schema mismatch {schema_name}.{table_name}; missing={missing}; "
             f"extra={extra}; type_mismatch={type_mismatch}; "
@@ -5856,8 +5905,17 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
         finally:
             cur.close()
 
-    # No declared primary key: use the table's logical identity columns.
-    key_cols = list(backup_key_values.keys())
+    # No declared destination primary key: use the configured stable natural
+    # identity, not the archive SERIAL id stored alongside it in the map.
+    natural_keys = {
+        "box_office_movies": ["movie_name_year"],
+        "models": ["model_name"],
+        "apis": ["api_key"],
+        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+    }
+    configured = natural_keys.get(table_name, [])
+    key_cols = (configured if configured and all(k in backup_key_values for k in configured)
+                else list(backup_key_values.keys()))
     where_sql = sql.SQL(" AND ").join(
         sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(n)) for n in key_cols)
     cur = destination_conn.cursor()
@@ -5907,22 +5965,50 @@ def _backup_write_map(destination_conn, generation, schema_name, table_name,
 def _backup_process_table(source_conn, destination_conn, generation,
                           schema_name, table_name, source_meta, destination_meta):
     columns = [x["column_name"] for x in source_meta]
-    pk = _backup_table_pk(source_conn, schema_name, table_name)
-    if pk:
-        dest_pk = _backup_table_pk(destination_conn, schema_name, table_name)
-        if dest_pk != pk:
-            if (table_name == "bot_order_payment_messages" and
-                    set(columns) >= {"order_id", "user_id", "message_id"} and
-                    (not dest_pk or not pk)):
+    source_pk = _backup_table_pk(source_conn, schema_name, table_name)
+    destination_pk = _backup_table_pk(destination_conn, schema_name, table_name)
+    pk = list(source_pk)
+    key_cols = _backup_logical_key_columns(table_name, columns, source_pk)
+    write_pk = list(source_pk)
+    if destination_pk != source_pk:
+        natural_key_tables = {
+            "box_office_movies": ["movie_name_year"],
+            "models": ["model_name"],
+            "apis": ["api_key"],
+            "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+        }
+        can_use_natural_key = (
+            bool(source_pk) and not destination_pk
+            and table_name in natural_key_tables
+            and all(col in columns for col in natural_key_tables[table_name])
+        )
+        ledger_compatible = (
+            table_name == "bot_order_payment_messages"
+            and set(columns) >= {"order_id", "user_id", "message_id"}
+            and (not destination_pk or not source_pk)
+        )
+        safe_missing_pk_fallback = (
+            bool(source_pk) and not destination_pk
+            and all(col in columns for col in source_pk)
+            and _backup_destination_key_is_unique(destination_conn, schema_name,
+                                                  table_name, source_pk)
+        )
+        if can_use_natural_key or ledger_compatible or safe_missing_pk_fallback:
+            # Keep source_pk for +10000 ID generation and identity mapping,
+            # but do not use ON CONFLICT(source PK) when BACK DB has no PK.
+            write_pk = []
+            if ledger_compatible:
                 pk = []
-            else:
-                raise BackupSchemaError(
-                    f"Primary-key mismatch {schema_name}.{table_name}: source={pk}, back={dest_pk}")
-    key_cols = _backup_logical_key_columns(table_name, columns, pk)
+                key_cols = _backup_logical_key_columns(table_name, columns, pk)
+        else:
+            raise BackupSchemaError(
+                f"Primary-key mismatch {schema_name}.{table_name}: "
+                f"source={source_pk}, back={destination_pk}; "
+                "destination key is absent, nullable, or duplicated")
 
     auto_pk = None
-    if len(pk) == 1:
-        pk_meta = next((x for x in source_meta if x["column_name"] == pk[0]), None)
+    if len(source_pk) == 1:
+        pk_meta = next((x for x in source_meta if x["column_name"] == source_pk[0]), None)
         if pk_meta and _backup_is_auto_column(pk_meta) and pk_meta.get("data_type") in (
             "smallint", "integer", "bigint"):
             auto_pk = pk[0]
@@ -6030,7 +6116,7 @@ def _backup_process_table(source_conn, destination_conn, generation,
 
                 affected = _backup_upsert_row(
                     destination_conn, schema_name, table_name,
-                    columns, pk, backup_row, backup_key)
+                    columns, write_pk, backup_row, backup_key)
                 if affected == 1:
                     inserted += 1
                 elif affected == 2:
@@ -6736,7 +6822,6 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
-
 
 
 
