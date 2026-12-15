@@ -2178,6 +2178,426 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 
 
+# ============================================================
+# MOVIES_NAME AUTO BACKUP
+# ALL CHAT DB -> BACK DB
+#
+# EXACT ROW COPY
+# PRESERVE ID, GROUP_KEY AND ALL VALUES
+# NEVER OVERWRITE EXISTING ROWS
+# NEVER DELETE ANY ROW
+# ============================================================
+
+import threading
+import psycopg2
+
+
+MOVIES_NAME_BACKUP_STARTED = False
+MOVIES_NAME_BACKUP_LOCK = threading.Lock()
+
+
+# ============================================================
+# MAIN BACKUP FUNCTION
+# ============================================================
+
+def backup_movies_name_to_back_db():
+
+    global MOVIES_NAME_BACKUP_STARTED
+
+    with MOVIES_NAME_BACKUP_LOCK:
+
+        if MOVIES_NAME_BACKUP_STARTED:
+            print("MOVIES_NAME BACKUP ALREADY STARTED.")
+            return
+
+        MOVIES_NAME_BACKUP_STARTED = True
+
+    source_conn = None
+    destination_conn = None
+
+    source_cur = None
+    destination_cur = None
+
+    copied_count = 0
+    inserted_count = 0
+    already_existing_count = 0
+
+    batch_size = 500
+
+    columns = [
+        "id",
+        "group_key",
+        "original_title",
+        "release_year",
+        "lead_actors"
+    ]
+
+    try:
+
+        # ----------------------------------------------------
+        # 1. CONNECT TO ALL CHAT DB
+        # ----------------------------------------------------
+
+        source_conn = get_all_chat_db_conn()
+
+        if source_conn is None:
+            raise RuntimeError(
+                "ALL CHAT DB connection returned None."
+            )
+
+        # Named cursor allows batch reading.
+        source_cur = source_conn.cursor(
+            name="movies_name_backup_source_cursor"
+        )
+
+        source_cur.itersize = batch_size
+
+        source_cur.execute("""
+            SELECT
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            FROM public.movies_name
+            ORDER BY id
+        """)
+
+        # ----------------------------------------------------
+        # 2. CONNECT TO BACK DB
+        # ----------------------------------------------------
+
+        destination_conn = get_back_db_conn()
+
+        if destination_conn is None:
+            raise RuntimeError(
+                "BACK DB connection returned None."
+            )
+
+        destination_cur = destination_conn.cursor()
+
+        # ----------------------------------------------------
+        # 3. GET SOURCE ROW COUNT
+        # ----------------------------------------------------
+
+        count_cur = source_conn.cursor()
+
+        count_cur.execute("""
+            SELECT COUNT(*)
+            FROM public.movies_name
+        """)
+
+        source_total = count_cur.fetchone()[0]
+
+        count_cur.close()
+
+        # ----------------------------------------------------
+        # 4. READ AND COPY IN BATCHES
+        # ----------------------------------------------------
+
+        insert_query = """
+            INSERT INTO public.movies_name (
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+        """
+
+        verify_query = """
+            SELECT
+                id,
+                group_key,
+                original_title,
+                release_year,
+                lead_actors
+            FROM public.movies_name
+            WHERE id = ANY(%s)
+        """
+
+        while True:
+
+            batch = source_cur.fetchmany(batch_size)
+
+            if not batch:
+                break
+
+            # Preserve every original value.
+            destination_cur.executemany(
+                insert_query,
+                batch
+            )
+
+            batch_inserted = destination_cur.rowcount
+
+            if batch_inserted < 0:
+                batch_inserted = 0
+
+            inserted_count += batch_inserted
+
+            # ------------------------------------------------
+            # 5. VERIFY EVERY ROW IN THIS BATCH
+            # ------------------------------------------------
+
+            batch_ids = [
+                row[0]
+                for row in batch
+            ]
+
+            destination_cur.execute(
+                verify_query,
+                (batch_ids,)
+            )
+
+            destination_rows = {
+                row[0]: row
+                for row in destination_cur.fetchall()
+            }
+
+            for original_row in batch:
+
+                original_id = original_row[0]
+
+                saved_row = destination_rows.get(
+                    original_id
+                )
+
+                if saved_row is None:
+
+                    raise RuntimeError(
+                        "BACKUP VERIFICATION FAILED: "
+                        f"Missing ID {original_id}"
+                    )
+
+                # Compare every column exactly.
+                if tuple(saved_row) != tuple(original_row):
+
+                    raise RuntimeError(
+                        "BACKUP DATA MISMATCH: "
+                        f"ID {original_id}. "
+                        "Existing BACK DB row was NOT overwritten."
+                    )
+
+            copied_count += len(batch)
+
+            already_existing_count = (
+                copied_count - inserted_count
+            )
+
+            print(
+                "MOVIES_NAME BACKUP PROGRESS:",
+                copied_count,
+                "/",
+                source_total,
+                "| INSERTED:",
+                inserted_count,
+                "| ALREADY EXISTING:",
+                already_existing_count
+            )
+
+        # ----------------------------------------------------
+        # 6. FINAL ROW COUNT CHECK
+        # ----------------------------------------------------
+
+        destination_cur.execute("""
+            SELECT COUNT(*)
+            FROM public.movies_name
+        """)
+
+        destination_total = destination_cur.fetchone()[0]
+
+        if copied_count != source_total:
+
+            raise RuntimeError(
+                "SOURCE ROW COUNT MISMATCH: "
+                f"Read {copied_count}, expected {source_total}."
+            )
+
+        # All source rows must now be present in BACK DB.
+        # Destination may contain older additional rows.
+        if destination_total < source_total:
+
+            raise RuntimeError(
+                "BACK DB ROW COUNT IS LESS THAN SOURCE."
+            )
+
+        # ----------------------------------------------------
+        # 7. UPDATE SERIAL SEQUENCE SAFELY
+        # ----------------------------------------------------
+
+        destination_cur.execute("""
+            SELECT pg_get_serial_sequence(
+                'public.movies_name',
+                'id'
+            )
+        """)
+
+        sequence_name = destination_cur.fetchone()[0]
+
+        if sequence_name:
+
+            destination_cur.execute("""
+                SELECT MAX(id)
+                FROM public.movies_name
+            """)
+
+            max_id = destination_cur.fetchone()[0]
+
+            if max_id is not None:
+
+                destination_cur.execute(
+                    """
+                    SELECT setval(
+                        %s::regclass,
+                        %s,
+                        TRUE
+                    )
+                    """,
+                    (sequence_name, max_id)
+                )
+
+        # ----------------------------------------------------
+        # 8. COMMIT ONLY AFTER ALL VERIFICATIONS
+        # ----------------------------------------------------
+
+        destination_conn.commit()
+
+        source_conn.rollback()
+
+        print(
+            "========================================"
+        )
+
+        print(
+            "MOVIES_NAME BACKUP SUCCESSFUL"
+        )
+
+        print(
+            "ALL CHAT ROWS:",
+            source_total
+        )
+
+        print(
+            "BACK DB ROWS:",
+            destination_total
+        )
+
+        print(
+            "NEW ROWS INSERTED:",
+            inserted_count
+        )
+
+        print(
+            "ALREADY EXISTING:",
+            already_existing_count
+        )
+
+        print(
+            "VERIFIED ROWS:",
+            copied_count
+        )
+
+        print(
+            "========================================"
+        )
+
+        # ----------------------------------------------------
+        # 9. ADMIN SUCCESS MESSAGE
+        # ----------------------------------------------------
+
+        try:
+
+            bot.send_message(
+                ADMIN_ID,
+                "✅ MOVIES_NAME BACKUP COMPLETED.\n\n"
+                f"ALL CHAT ROWS: {source_total}\n"
+                f"BACK DB ROWS: {destination_total}\n"
+                f"NEW ROWS INSERTED: {inserted_count}\n"
+                f"ALREADY EXISTING: {already_existing_count}\n"
+                f"VERIFIED ROWS: {copied_count}\n\n"
+                "✅ All source rows verified.\n"
+                "✅ Existing BACK DB rows preserved.\n"
+                "✅ No rows deleted or overwritten."
+            )
+
+        except Exception as notify_error:
+
+            print(
+                "MOVIES_NAME ADMIN NOTIFICATION ERROR:",
+                repr(notify_error)
+            )
+
+    except Exception as e:
+
+        if destination_conn:
+            destination_conn.rollback()
+
+        print(
+            "MOVIES_NAME BACKUP ERROR:",
+            repr(e)
+        )
+
+        try:
+
+            bot.send_message(
+                ADMIN_ID,
+                "❌ MOVIES_NAME BACKUP FAILED.\n\n"
+                + repr(e)
+                + "\n\n"
+                "BACKUP TRANSACTION ROLLED BACK.\n"
+                "Existing BACK DB rows were not deleted."
+            )
+
+        except Exception as notify_error:
+
+            print(
+                "MOVIES_NAME ERROR NOTIFICATION FAILED:",
+                repr(notify_error)
+            )
+
+    finally:
+
+        if source_cur:
+            source_cur.close()
+
+        if destination_cur:
+            destination_cur.close()
+
+        if source_conn:
+            source_conn.close()
+
+        if destination_conn:
+            destination_conn.close()
+
+
+# ============================================================
+# START AUTOMATICALLY IN BACKGROUND
+# CALL ONCE WHEN BOT STARTS
+# ============================================================
+
+def start_movies_name_auto_backup():
+
+    backup_thread = threading.Thread(
+        target=backup_movies_name_to_back_db,
+        daemon=True,
+        name="MOVIES_NAME_BACKUP"
+    )
+
+    backup_thread.start()
+
+
+start_movies_name_auto_backup()
+
+# ============================================================
+# END MOVIES_NAME AUTO BACKUP
+# ============================================================
+
+
+
+
 
 # ========= FLASK =========
 app = Flask(__name__)
@@ -4827,6 +5247,8 @@ def movies_name_channel_handler(m):
 
 
 
+
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -6149,10 +6571,117 @@ def stop_backup_scheduler():
 
 
 # ============================================================
-# END — IMPORT THIS FILE AND CALL:
-# start_backup_scheduler(bot, ALL_CHAT_DATABASE_URL, BACK_DB_URL)
+# AUTOMATIC STARTUP — NO MANUAL SCHEDULER CALL REQUIRED
+#
+# IMPORTANT:
+#   Paste this complete system at module level in the MAIN Bot 1 file,
+#   AFTER `bot` and the database URL settings have been defined.
+#   It will then start itself once. Do NOT put it inside a message handler.
+#
+#   It reads BACKUP_HOUR, BACKUP_MINS and BACKUP_REPORT_GROUP_ID from
+#   the settings already defined near the TOP of the main Bot 1 file.
 # ============================================================
 
+_BACKUP_AUTO_BOOTSTRAP_THREAD = None
+_BACKUP_AUTO_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _backup_auto_bootstrap():
+    """Wait briefly for main bot globals, then start the scheduler exactly once."""
+    global _BACKUP_AUTO_BOOTSTRAP_THREAD
+    max_wait_seconds = 180
+    check_every_seconds = 2
+    waited = 0
+    last_reason = None
+
+    while waited <= max_wait_seconds and not _BACKUP_STOP_EVENT.is_set():
+        main_bot = globals().get("bot")
+        source_url = (globals().get("ALL_CHAT_DATABASE_URL")
+                      or os.getenv("ALL_CHAT_DATABASE_URL"))
+        destination_url = (globals().get("BACK_DB_URL")
+                           or os.getenv("BACK_DB_URL"))
+
+        missing = []
+        if main_bot is None:
+            missing.append("bot object")
+        if not source_url:
+            missing.append("ALL_CHAT_DATABASE_URL")
+        if not destination_url:
+            missing.append("BACK_DB_URL")
+
+        if not missing:
+            try:
+                started = start_backup_scheduler(
+                    main_bot,
+                    source_url,
+                    destination_url,
+                )
+                message = (
+                    "BACKUP AUTO-START CHECK ✅\n"
+                    f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    f"Scheduler start result: {started}\n"
+                    f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+                    "The scheduler will send a diagnostic report when each scheduled run begins."
+                )
+                _backup_admin_notify(main_bot, message)
+                logging.info("BACKUP automatic bootstrap completed; started=%s", started)
+                return
+            except Exception as exc:
+                last_reason = f"{type(exc).__name__}: {exc}"
+                logging.exception("BACKUP AUTOMATIC STARTUP FAILED")
+                if main_bot is not None:
+                    _backup_admin_notify(
+                        main_bot,
+                        "BACKUP AUTO-START FAILED ❌\n"
+                        f"Time: {datetime.now().astimezone()}\n"
+                        f"Error: {last_reason[:2500]}\n"
+                        f"Interval settings: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+                        f"Report group ID configured: {'YES' if BACKUP_REPORT_GROUP_ID else 'NO'}"
+                    )
+                return
+
+        last_reason = "Waiting for: " + ", ".join(missing)
+        logging.info("BACKUP auto-start waiting (%ss): %s", waited, last_reason)
+        time.sleep(check_every_seconds)
+        waited += check_every_seconds
+
+    logging.error("BACKUP AUTO-START ABORTED after %s seconds: %s", max_wait_seconds, last_reason)
+    main_bot = globals().get("bot")
+    if main_bot is not None:
+        _backup_admin_notify(
+            main_bot,
+            "BACKUP AUTO-START ABORTED ❌\n"
+            f"Waited: {max_wait_seconds} seconds\n"
+            f"Reason: {last_reason or 'main bot/database settings were not ready'}\n"
+            "Check that this complete backup system is pasted at module level AFTER bot and DB URL definitions."
+        )
+
+
+def start_backup_auto_on_import():
+    """Launch the bootstrap thread once when this code is loaded."""
+    global _BACKUP_AUTO_BOOTSTRAP_THREAD
+    with _BACKUP_AUTO_BOOTSTRAP_LOCK:
+        if (_BACKUP_AUTO_BOOTSTRAP_THREAD is not None
+                and _BACKUP_AUTO_BOOTSTRAP_THREAD.is_alive()):
+            logging.warning("BACKUP auto-bootstrap already running; duplicate start ignored")
+            return False
+        _BACKUP_AUTO_BOOTSTRAP_THREAD = threading.Thread(
+            target=_backup_auto_bootstrap,
+            name="back-db-auto-bootstrap",
+            daemon=True,
+        )
+        _BACKUP_AUTO_BOOTSTRAP_THREAD.start()
+        logging.info("BACKUP auto-bootstrap thread launched")
+        return True
+
+
+# This call is intentionally at module level, like the old MOVIES_NAME
+# automatic backup starter. It does not run inside a Telegram message handler.
+start_backup_auto_on_import()
+
+# ============================================================
+# END BACKUP SYSTEM
+# ============================================================
 
 
 
