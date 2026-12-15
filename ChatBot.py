@@ -1,5 +1,4 @@
 
-
 ## bot.py  (PostgreSQL SAFE – FULL FIX, nothing removed)
 
 import telebot
@@ -2141,7 +2140,7 @@ FLW_BASE = "https://api.flutterwave.com/v3"
 
 
 BACKUP_HOUR = 0
-BACKUP_MINS = 10
+BACKUP_MINS = 4
 
 BACKUP_REPORT_GROUP_ID = -1005751862374
 
@@ -5403,6 +5402,38 @@ def _backup_group_send_test(bot_instance, message):
         return {"ok": False, "error": _BACKUP_LAST_GROUP_SEND_ERROR}
 
 
+def _backup_send_group_report_chunks(bot_instance, lines, max_chars=3400):
+    """Send a long per-table report as several Telegram messages."""
+    chunks = []
+    current = ""
+    for line in lines:
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > max_chars and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    results = []
+    for index, chunk in enumerate(chunks, 1):
+        header = f"\n[Part {index}/{len(chunks)}]" if len(chunks) > 1 else ""
+        results.append(_backup_group_send_test(bot_instance, chunk + header))
+    return {"ok": bool(results) and all(x.get("ok") for x in results),
+            "error": "; ".join(x.get("error") for x in results if x.get("error")) or None,
+            "parts": len(chunks)}
+
+
+def _backup_destination_table_count(destination_conn, schema_name, table_name):
+    cur = destination_conn.cursor()
+    try:
+        cur.execute(sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name)))
+        return int(cur.fetchone()[0])
+    finally:
+        cur.close()
+
+
 class BackupSourceError(RuntimeError):
     pass
 
@@ -6320,15 +6351,27 @@ def run_back_db_backup(bot_instance):
             finally:
                 cur.close()
             logging.info("BACKUP CHECK COMPLETE: no new or changed rows")
-            group_result = _backup_group_send_test(
-                bot_instance,
-                "BACKUP CHECK COMPLETED ✅\nNo new or changed rows were found.\n"
-                f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                f"Tables checked: {totals['tables']}\nRows scanned: {totals['rows_seen']:,}\n"
-                "Back DB remains unchanged."
-            )
+            report_lines = [
+                "ALL CHAT → BACK DB BACKUP CHECK COMPLETED ✅",
+                f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+                f"Tables included: {len(tables)} | Excluded: movies_name",
+                f"Total All Chat rows scanned: {totals['rows_seen']:,}",
+                "No new or changed rows needed copying.",
+                "",
+                "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED):"
+            ]
+            for t in tables:
+                schema_name, table_name = t["schema_name"], t["table_name"]
+                key = f"{schema_name}.{table_name}"
+                back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
+                source_count = table_counts.get(key, 0)
+                report_lines.append(f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | New: 0 | Updated: 0")
+                table_results[key] = {"all_chat_rows": source_count, "back_db_rows": back_count,
+                                      "inserted": 0, "updated": 0, "unchanged": source_count}
+            group_result = _backup_send_group_report_chunks(bot_instance, report_lines)
             return {"status": "no_changes", "stage": stage,
-                    "group_report": group_result, **totals, "table_counts": table_counts}
+                    "group_report": group_result, **totals, "table_counts": table_counts,
+                    "table_results": table_results}
 
         stage = "writing_backup_run_log"
         completed_at = datetime.now(timezone.utc)
@@ -6351,18 +6394,29 @@ def run_back_db_backup(bot_instance):
             cur.close()
 
         finish = [
-            "BACKUP COMPLETED SUCCESSFULLY ✅",
+            "ALL CHAT → BACK DB BACKUP COMPLETED SUCCESSFULLY ✅",
             f"Finished: {completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-            f"Tables checked: {totals['tables']}",
-            f"Rows scanned: {totals['rows_seen']:,}",
-            f"New rows copied: {totals['inserted']:,}",
-            f"Rows updated: {totals['updated']:,}",
-            f"Unchanged rows: {totals['unchanged']:,}",
-            f"Excluded table: movies_name",
+            f"Tables included: {len(tables)} | Excluded: movies_name",
+            f"Total All Chat rows scanned: {totals['rows_seen']:,}",
+            f"New rows copied: {totals['inserted']:,} | Updated: {totals['updated']:,} | Unchanged: {totals['unchanged']:,}",
+            "",
+            "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED | UNCHANGED):"
         ]
-        group_result = _backup_group_send_test(bot_instance, "\n".join(finish))
+        for t in tables:
+            schema_name, table_name = t["schema_name"], t["table_name"]
+            key = f"{schema_name}.{table_name}"
+            result = table_results.get(key, {})
+            source_count = table_counts.get(key, 0)
+            back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
+            finish.append(
+                f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | "
+                f"New: {result.get('inserted', 0):,} | Updated: {result.get('updated', 0):,} | "
+                f"Unchanged: {result.get('unchanged', 0):,}"
+            )
+        group_result = _backup_send_group_report_chunks(bot_instance, finish)
         return {"status": "success", "stage": "completed",
-                "group_report": group_result, **totals, "table_counts": table_counts}
+                "group_report": group_result, **totals, "table_counts": table_counts,
+                "table_results": table_results}
 
     except Exception as exc:
         logging.exception("BACK DB AUTOMATIC BACKUP FAILED")
