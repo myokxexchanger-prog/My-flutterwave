@@ -1666,65 +1666,63 @@ try:
     WHERE status = 'OFF'
     """)
 
+    # ========================================================
+    # USER ACCESS CONTROL TABLE
+    # ========================================================
 
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS public.user_access_control (
+        id BIGSERIAL PRIMARY KEY,
+        control_type TEXT NOT NULL,
+        user_id BIGINT,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        restriction_type TEXT,
+        blocked_until TIMESTAMPTZ,
+        reason TEXT,
+        bot_mode TEXT DEFAULT 'ON',
+        response_mode TEXT DEFAULT 'NOTIFY',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
 
+        CONSTRAINT user_access_control_type_check
+        CHECK (control_type IN ('USER', 'GLOBAL')),
 
-# ================= USER ACCESS CONTROL TABLE =================
+        CONSTRAINT user_access_control_status_check
+        CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
 
-back_cur.execute("""
-CREATE TABLE IF NOT EXISTS public.user_access_control (
-    id BIGSERIAL PRIMARY KEY,
-    control_type TEXT NOT NULL,
-    user_id BIGINT,
-    status TEXT NOT NULL DEFAULT 'ACTIVE',
-    restriction_type TEXT,
-    blocked_until TIMESTAMPTZ,
-    reason TEXT,
-    bot_mode TEXT DEFAULT 'ON',
-    response_mode TEXT DEFAULT 'NOTIFY',
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW(),
+        CONSTRAINT user_access_control_restriction_check
+        CHECK (
+            restriction_type IS NULL
+            OR restriction_type IN ('TEMPORARY', 'PERMANENT')
+        ),
 
-    CONSTRAINT user_access_control_type_check
-    CHECK (control_type IN ('USER', 'GLOBAL')),
+        CONSTRAINT user_access_control_bot_mode_check
+        CHECK (bot_mode IN ('ON', 'OFF')),
 
-    CONSTRAINT user_access_control_status_check
-    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+        CONSTRAINT user_access_control_response_check
+        CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+    )
+    """)
 
-    CONSTRAINT user_access_control_restriction_check
-    CHECK (
-        restriction_type IS NULL
-        OR restriction_type IN ('TEMPORARY', 'PERMANENT')
-    ),
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS
+    user_access_control_global_unique
+    ON public.user_access_control (control_type)
+    WHERE control_type = 'GLOBAL'
+    """)
 
-    CONSTRAINT user_access_control_bot_mode_check
-    CHECK (bot_mode IN ('ON', 'OFF')),
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS
+    user_access_control_user_unique
+    ON public.user_access_control (user_id)
+    WHERE control_type = 'USER'
+    """)
 
-    CONSTRAINT user_access_control_response_check
-    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
-)
-""")
-
-back_cur.execute("""
-CREATE UNIQUE INDEX IF NOT EXISTS
-user_access_control_global_unique
-ON public.user_access_control (control_type)
-WHERE control_type = 'GLOBAL'
-""")
-
-back_cur.execute("""
-CREATE UNIQUE INDEX IF NOT EXISTS
-user_access_control_user_unique
-ON public.user_access_control (user_id)
-WHERE control_type = 'USER'
-""")
-
-back_cur.execute("""
-CREATE INDEX IF NOT EXISTS
-user_access_control_blocked_until_idx
-ON public.user_access_control (blocked_until)
-""")
-
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS
+    user_access_control_blocked_until_idx
+    ON public.user_access_control (blocked_until)
+    """)
 
     # ========================================================
     # SAVE ALL BACK DB TABLES
