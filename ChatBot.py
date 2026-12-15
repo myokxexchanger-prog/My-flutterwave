@@ -5248,8 +5248,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5878,9 +5876,38 @@ def _backup_max_pk(destination_conn, schema_name, table_name, pk_column):
         cur.close()
 
 
+def _backup_pg_value(value, column_meta=None):
+    """Adapt JSON/JSONB values without flattening or losing nested content.
+
+    psycopg2 cannot adapt a raw Python dict.  JSON/JSONB columns must be sent
+    through psycopg2.extras.Json.  Lists/tuples are wrapped only when the
+    source column is JSON/JSONB, so native PostgreSQL array columns keep their
+    normal psycopg2 adaptation behavior.
+    """
+    meta = column_meta or {}
+    data_type = str(meta.get("data_type") or "").lower()
+    udt_name = str(meta.get("udt_name") or "").lower()
+    is_json_column = data_type in ("json", "jsonb") or udt_name in ("json", "jsonb")
+
+    if is_json_column or isinstance(value, dict):
+        if value is None:
+            return None
+        return Json(
+            value,
+            dumps=lambda obj: json.dumps(
+                obj, ensure_ascii=False, separators=(",", ":"), default=str
+            ),
+        )
+    return value
+
+
 def _backup_upsert_row(destination_conn, schema_name, table_name,
-                       columns, pk_columns, row_data, backup_key_values):
+                       columns, pk_columns, row_data, backup_key_values,
+                       column_meta=None):
     values = dict(row_data)
+    meta_by_name = {item.get("column_name"): item for item in (column_meta or [])}
+    adapted_values = {name: _backup_pg_value(values.get(name), meta_by_name.get(name))
+                      for name in columns}
     if pk_columns:
         values.update(backup_key_values)
         names = list(columns)
@@ -5900,7 +5927,7 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
             placeholders, conflict_sql)
         cur = destination_conn.cursor()
         try:
-            cur.execute(query, [values.get(n) for n in names])
+            cur.execute(query, [adapted_values.get(n) for n in names])
             return cur.rowcount
         finally:
             cur.close()
@@ -5931,14 +5958,15 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
                     sql.SQL("{}=%s").format(sql.Identifier(n)) for n in update_cols)
                 cur.execute(sql.SQL("UPDATE {}.{} SET {} WHERE {}").format(
                     sql.Identifier(schema_name), sql.Identifier(table_name), set_sql, where_sql),
-                    [row_data.get(n) for n in update_cols] + [backup_key_values[n] for n in key_cols])
+                    [adapted_values.get(n) for n in update_cols] +
+                    [_backup_pg_value(backup_key_values[n], meta_by_name.get(n)) for n in key_cols])
             return 2
         names = list(columns)
         cur.execute(sql.SQL("INSERT INTO {}.{} ({}) VALUES ({})").format(
             sql.Identifier(schema_name), sql.Identifier(table_name),
             sql.SQL(",").join(sql.Identifier(n) for n in names),
             sql.SQL(",").join(sql.Placeholder() for _ in names)),
-            [row_data.get(n) for n in names])
+            [adapted_values.get(n) for n in names])
         return 1
     finally:
         cur.close()
@@ -6116,7 +6144,8 @@ def _backup_process_table(source_conn, destination_conn, generation,
 
                 affected = _backup_upsert_row(
                     destination_conn, schema_name, table_name,
-                    columns, write_pk, backup_row, backup_key)
+                    columns, write_pk, backup_row, backup_key,
+                    column_meta=source_meta)
                 if affected == 1:
                     inserted += 1
                 elif affected == 2:
@@ -6822,6 +6851,11 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
+
+
+
+
+
 
 
 
