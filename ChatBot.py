@@ -5244,6 +5244,8 @@ def movies_name_channel_handler(m):
 
 
 
+
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5324,6 +5326,78 @@ _BACKUP_RUN_LOCK = threading.Lock()
 _BACKUP_STOP_EVENT = threading.Event()
 _BACKUP_SOURCE_URL_OVERRIDE = None
 _BACKUP_DESTINATION_URL_OVERRIDE = None
+_BACKUP_LAST_GROUP_SEND_ERROR = None
+_BACKUP_LAST_GROUP_SEND_OK = None
+_BACKUP_SCHEDULER_STARTED_AT = None
+
+
+def _backup_admin_targets():
+    """Find the bot owner's private Telegram ID from common main-file names."""
+    candidates = []
+    for name in ("BACKUP_ADMIN_ID", "ADMIN_ID", "OWNER_ID", "CREATOR_ID", "ADMIN_IDS"):
+        value = globals().get(name)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple, set)):
+            candidates.extend(value)
+        elif isinstance(value, dict):
+            candidates.extend(value.keys())
+        else:
+            candidates.append(value)
+    result = []
+    for value in candidates:
+        try:
+            target = int(value)
+            if target > 0 and target not in result:
+                result.append(target)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _backup_platform_details():
+    """Return safe runtime details; never include database URLs or secrets."""
+    import socket
+    return {
+        "host": socket.gethostname(),
+        "render": "yes" if os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID") else "not detected",
+        "service": os.getenv("RENDER_SERVICE_NAME") or os.getenv("RENDER_SERVICE_ID") or "unknown",
+        "python": __import__("sys").version.split()[0],
+        "timezone": datetime.now().astimezone().tzname() or "unknown",
+    }
+
+
+def _backup_admin_notify(bot_instance, message):
+    """Send diagnostics to the configured private admin ID(s)."""
+    targets = _backup_admin_targets()
+    if not targets:
+        logging.error("BACKUP ADMIN REPORT NOT SENT: no positive ADMIN_ID/OWNER_ID found in main file")
+        return {"ok": False, "error": "No admin ID found. Define ADMIN_ID or BACKUP_ADMIN_ID."}
+    errors = []
+    sent = []
+    for target in targets:
+        try:
+            bot_instance.send_message(target, str(message)[:3900])
+            sent.append(target)
+        except Exception as exc:
+            errors.append(f"{target}: {type(exc).__name__}: {exc}")
+            logging.exception("BACKUP ADMIN TELEGRAM REPORT FAILED for %s", target)
+    return {"ok": bool(sent), "sent_to": sent, "error": "; ".join(errors) if errors else None}
+
+
+def _backup_group_send_test(bot_instance, message):
+    """Attempt a real group message and retain the exact Telegram failure."""
+    global _BACKUP_LAST_GROUP_SEND_ERROR, _BACKUP_LAST_GROUP_SEND_OK
+    try:
+        _backup_send(bot_instance, message)
+        _BACKUP_LAST_GROUP_SEND_OK = True
+        _BACKUP_LAST_GROUP_SEND_ERROR = None
+        return {"ok": True, "error": None}
+    except Exception as exc:
+        _BACKUP_LAST_GROUP_SEND_OK = False
+        _BACKUP_LAST_GROUP_SEND_ERROR = f"{type(exc).__name__}: {exc}"
+        logging.exception("BACKUP GROUP MESSAGE FAILED")
+        return {"ok": False, "error": _BACKUP_LAST_GROUP_SEND_ERROR}
 
 
 class BackupSourceError(RuntimeError):
@@ -5402,13 +5476,11 @@ def _backup_send(bot_instance, message):
 
 
 def _backup_notify(bot_instance, message):
-    """Telegram reporting must never prevent the database backup itself."""
-    try:
-        _backup_send(bot_instance, message)
-        return True
-    except Exception:
-        logging.exception("BACKUP TELEGRAM REPORT FAILED; continuing database backup")
-        return False
+    """Group reporting must never prevent the database backup itself."""
+    result = _backup_group_send_test(bot_instance, message)
+    if not result["ok"]:
+        logging.error("BACKUP TELEGRAM GROUP REPORT FAILED: %s", result["error"])
+    return bool(result["ok"])
 
 
 
@@ -6107,15 +6179,22 @@ def run_back_db_backup(bot_instance):
     totals = {"tables": 0, "rows_seen": 0, "inserted": 0, "updated": 0, "unchanged": 0}
     table_counts = {}
     table_results = {}
+    stage = "starting"
     try:
+        stage = "connecting_to_all_chat_db"
         source_conn = _backup_connect_source()
+        stage = "reading_all_chat_generation"
         generation = _backup_source_generation(source_conn)
+        stage = "connecting_to_back_db"
         destination_conn = _backup_connect_destination()
+        stage = "checking_back_db_lock_and_metadata"
         backup_lock_acquired = _backup_ensure_metadata(destination_conn)
 
         # Read all table names and row counts first. movies_name is excluded.
+        stage = "listing_all_chat_tables"
         tables = _backup_order_tables_by_foreign_keys(
             source_conn, _backup_list_tables(source_conn))
+        stage = "validating_foreign_keys"
         _backup_validate_fk_targets(source_conn)
         for t in tables:
             schema_name, table_name = t["schema_name"], t["table_name"]
@@ -6128,6 +6207,7 @@ def run_back_db_backup(bot_instance):
                 cur.close()
 
         # Validate schemas before copying any rows.
+        stage = "validating_table_schemas"
         schema_cache = {}
         for t in tables:
             key = (t["schema_name"], t["table_name"])
@@ -6155,6 +6235,7 @@ def run_back_db_backup(bot_instance):
         # Preflight every table before writing. This guarantees the STARTED
         # report is sent before the first backup row is copied, and a clean
         # database produces no Telegram notification at all.
+        stage = "checking_for_new_or_changed_rows"
         changed_tables = []
         for t in tables:
             schema_name, table_name = t["schema_name"], t["table_name"]
@@ -6180,6 +6261,7 @@ def run_back_db_backup(bot_instance):
 
         any_changes = bool(changed_tables)
         if any_changes:
+            stage = "copying_rows_to_back_db"
             report = [
                 "BACKUP STARTED ⏳",
                 f"Time: {started_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
@@ -6204,6 +6286,7 @@ def run_back_db_backup(bot_instance):
                 totals["updated"] += result["updated"]
                 totals["unchanged"] += result["unchanged"]
         else:
+            stage = "no_changes_recording_check"
             for t in tables:
                 schema_name, table_name = t["schema_name"], t["table_name"]
                 src_meta, _ = schema_cache[(schema_name, table_name)]
@@ -6233,9 +6316,18 @@ def run_back_db_backup(bot_instance):
                 destination_conn.commit()
             finally:
                 cur.close()
-            logging.info("BACKUP CHECK COMPLETE: no new or changed rows; no Telegram message sent")
-            return {"status": "no_changes", **totals, "table_counts": table_counts}
+            logging.info("BACKUP CHECK COMPLETE: no new or changed rows")
+            group_result = _backup_group_send_test(
+                bot_instance,
+                "BACKUP CHECK COMPLETED ✅\nNo new or changed rows were found.\n"
+                f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                f"Tables checked: {totals['tables']}\nRows scanned: {totals['rows_seen']:,}\n"
+                "Back DB remains unchanged."
+            )
+            return {"status": "no_changes", "stage": stage,
+                    "group_report": group_result, **totals, "table_counts": table_counts}
 
+        stage = "writing_backup_run_log"
         completed_at = datetime.now(timezone.utc)
         cur = destination_conn.cursor()
         try:
@@ -6265,8 +6357,9 @@ def run_back_db_backup(bot_instance):
             f"Unchanged rows: {totals['unchanged']:,}",
             f"Excluded table: movies_name",
         ]
-        _backup_notify(bot_instance, "\n".join(finish))
-        return {"status": "success", **totals, "table_counts": table_counts}
+        group_result = _backup_group_send_test(bot_instance, "\n".join(finish))
+        return {"status": "success", "stage": "completed",
+                "group_report": group_result, **totals, "table_counts": table_counts}
 
     except Exception as exc:
         logging.exception("BACK DB AUTOMATIC BACKUP FAILED")
@@ -6286,7 +6379,8 @@ def run_back_db_backup(bot_instance):
                 _backup_notify(bot_instance, f"BACKUP CHECK FAILED ❌\nTime: {datetime.now().astimezone()}\nError: {str(exc)[:2500]}")
             except Exception:
                 logging.exception("BACKUP CHECK FAILURE REPORT COULD NOT BE SENT")
-        return {"status": "error", "error": str(exc), **totals}
+        return {"status": "error", "stage": stage,
+                "error_type": type(exc).__name__, "error": str(exc), **totals}
     finally:
         if source_conn:
             try:
@@ -6327,38 +6421,137 @@ def _backup_scheduler_loop(bot_instance):
     interval = _backup_interval_seconds()
     if interval <= 0:
         logging.info("BACKUP DISABLED: BACKUP_HOUR=0 and BACKUP_MINS=0")
+        _backup_admin_notify(bot_instance, "BACKUP DISABLED: both BACKUP_HOUR and BACKUP_MINS are 0.")
         return
-    if not BACKUP_REPORT_GROUP_ID:
-        logging.error("BACKUP scheduler not started: BACKUP_REPORT_GROUP_ID is not set")
-        return
-    logging.info("BACKUP scheduler started; interval=%s seconds", interval)
+
+    next_run = datetime.now().astimezone() + __import__("datetime").timedelta(seconds=interval)
+    logging.info("BACKUP scheduler started; interval=%s seconds; first run=%s", interval, next_run)
     while not _BACKUP_STOP_EVENT.wait(interval):
+        due_at = datetime.now().astimezone()
+        platform = _backup_platform_details()
+        due_message = (
+            "BACKUP SCHEDULE TIME REACHED ⏰\n"
+            f"Scheduled interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+            f"Due/entered at: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            "Status: BACKUP PROCESS ENTERED; beginning database connections.\n"
+            f"Render detected: {platform['render']} | Host: {platform['host']}"
+        )
+        admin_due = _backup_admin_notify(bot_instance, due_message)
+        group_start = _backup_group_send_test(
+            bot_instance,
+            "BACKUP STARTED ⏳\n"
+            f"Time: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Interval: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+            "Connecting to All Chat DB and Back DB..."
+        )
         try:
-            run_back_db_backup(bot_instance)
-        except Exception:
+            result = run_back_db_backup(bot_instance)
+            finished_at = datetime.now().astimezone()
+            if result.get("status") == "error":
+                outcome = (
+                    "BACKUP FAILED ❌\n"
+                    f"Stage: {result.get('stage')}\n"
+                    f"Error type: {result.get('error_type')}\n"
+                    f"Error: {str(result.get('error'))[:2200]}"
+                )
+            elif result.get("status") == "no_changes":
+                outcome = (
+                    "BACKUP CHECK COMPLETED — NO CHANGES ℹ️\n"
+                    "The schedule worked and both database checks completed; no rows needed copying."
+                )
+            elif result.get("status") == "success":
+                outcome = (
+                    "BACKUP COMPLETED SUCCESSFULLY ✅\n"
+                    f"Tables: {result.get('tables')} | Scanned: {result.get('rows_seen')}\n"
+                    f"Inserted: {result.get('inserted')} | Updated: {result.get('updated')} | Unchanged: {result.get('unchanged')}"
+                )
+            else:
+                outcome = f"BACKUP DID NOT RUN FULLY ⚠️\nResult: {result}"
+            group_result = result.get("group_report") or {
+                "ok": bool(_BACKUP_LAST_GROUP_SEND_OK),
+                "error": _BACKUP_LAST_GROUP_SEND_ERROR,
+            }
+            group_status = "SUCCESS" if group_result.get("ok") else "FAILED"
+            group_error = group_result.get("error") or "None"
+            admin_message = (
+                "BACKUP DIAGNOSTIC REPORT 📋\n"
+                f"Scheduled time reached: YES\n"
+                f"Backup function entered: YES\n"
+                f"Started: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                f"Finished: {finished_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                f"Interval setting: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+                f"All Chat DB: {'CONNECTED/READ' if result.get('status') != 'error' or result.get('stage') != 'connecting_to_all_chat_db' else 'CONNECTION FAILED'}\n"
+                f"Back DB: {'CONNECTED/USED' if result.get('stage') not in ('connecting_to_all_chat_db','reading_all_chat_generation','connecting_to_back_db') else ('CONNECTION FAILED' if result.get('stage') == 'connecting_to_back_db' else 'NOT REACHED')}\n"
+                f"Group send: {group_status}\nGroup error: {group_error}\n"
+                f"Admin due report sent: {'YES' if admin_due.get('ok') else 'NO'}\n"
+                f"Render detected: {platform['render']}\nHost: {platform['host']}\n"
+                f"Python: {platform['python']} | Timezone: {platform['timezone']}\n\n"
+                f"{outcome}"
+            )
+            admin_result = _backup_admin_notify(bot_instance, admin_message)
+            if not admin_result.get("ok"):
+                logging.error("BACKUP FINAL ADMIN REPORT FAILED: %s", admin_result.get("error"))
+        except Exception as exc:
             logging.exception("UNHANDLED BACKUP SCHEDULER ERROR")
+            _backup_admin_notify(
+                bot_instance,
+                "BACKUP SCHEDULER CRASH/EXCEPTION ❌\n"
+                f"Time: {datetime.now().astimezone()}\n"
+                f"Error: {type(exc).__name__}: {str(exc)[:2200]}\n"
+                f"Group start message: {'SUCCESS' if group_start.get('ok') else 'FAILED'}\n"
+                f"Group error: {group_start.get('error') or 'None'}\n"
+                f"Render detected: {platform['render']} | Host: {platform['host']}"
+            )
             _BACKUP_STOP_EVENT.wait(BACKUP_RETRY_SECONDS)
 
 
 def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url=None):
-    """Call once after bot setup; optional URLs may be passed from main-module globals."""
+    """Start diagnostics + periodic backup after bot and DB URLs are ready."""
     global _BACKUP_THREAD, _BACKUP_SOURCE_URL_OVERRIDE, _BACKUP_DESTINATION_URL_OVERRIDE
+    global _BACKUP_SCHEDULER_STARTED_AT
     with _BACKUP_THREAD_LOCK:
         if _BACKUP_THREAD and _BACKUP_THREAD.is_alive():
+            logging.warning("BACKUP scheduler start ignored: thread is already alive")
             return False
-        _backup_interval_seconds()  # validate settings before starting
+        interval = _backup_interval_seconds()
         if all_chat_database_url:
             _BACKUP_SOURCE_URL_OVERRIDE = str(all_chat_database_url)
         if back_db_url:
             _BACKUP_DESTINATION_URL_OVERRIDE = str(back_db_url)
-        if not BACKUP_HOUR and not BACKUP_MINS:
+        if interval <= 0:
             logging.info("Automatic backup disabled by settings")
+            _backup_admin_notify(bot_instance, "BACKUP NOT STARTED: BACKUP_HOUR=0 and BACKUP_MINS=0.")
             return False
-        if not BACKUP_REPORT_GROUP_ID:
-            raise ValueError("Set BACKUP_REPORT_GROUP_ID to the backup report group ID")
         if bot_instance is None:
             raise ValueError("Pass the Telegram bot object: start_backup_scheduler(bot)")
+
+        # The private admin ID is required for diagnostics. Accept either
+        # BACKUP_ADMIN_ID or the bot's existing ADMIN_ID/OWNER_ID setting.
+        targets = _backup_admin_targets()
+        if not targets:
+            logging.error("No admin ID found. Define ADMIN_ID or BACKUP_ADMIN_ID to receive diagnostics.")
+        if not BACKUP_REPORT_GROUP_ID:
+            raise ValueError("Set BACKUP_REPORT_GROUP_ID to the backup report group ID")
+
         _BACKUP_STOP_EVENT.clear()
+        _BACKUP_SCHEDULER_STARTED_AT = datetime.now().astimezone()
+        platform = _backup_platform_details()
+        next_run = _BACKUP_SCHEDULER_STARTED_AT + __import__("datetime").timedelta(seconds=interval)
+        startup_message = (
+            "BACKUP SCHEDULER STARTED ✅\n"
+            f"Started: {_BACKUP_SCHEDULER_STARTED_AT.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+            f"Next scheduled run: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Report group ID: {BACKUP_REPORT_GROUP_ID}\n"
+            f"Render detected: {platform['render']} | Host: {platform['host']}\n"
+            "The first backup runs after the full interval, not immediately."
+        )
+        admin_result = _backup_admin_notify(bot_instance, startup_message)
+        if not admin_result.get("ok"):
+            # Do not disable database backup just because the private admin
+            # diagnostic message could not be delivered. Keep the failure in logs.
+            logging.error("Scheduler started without startup admin delivery: %s", admin_result.get("error"))
+
         _BACKUP_THREAD = threading.Thread(
             target=_backup_scheduler_loop,
             args=(bot_instance,),
@@ -6366,8 +6559,8 @@ def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url
             daemon=True,
         )
         _BACKUP_THREAD.start()
+        logging.info("BACKUP scheduler thread started; next run=%s", next_run)
         return True
-
 
 def stop_backup_scheduler():
     """Optional graceful stop; normal bot shutdown may simply terminate the daemon."""
@@ -6378,9 +6571,6 @@ def stop_backup_scheduler():
 # END — IMPORT THIS FILE AND CALL:
 # start_backup_scheduler(bot, ALL_CHAT_DATABASE_URL, BACK_DB_URL)
 # ============================================================
-
-
-
 
 
 
