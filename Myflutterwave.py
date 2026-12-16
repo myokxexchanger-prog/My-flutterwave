@@ -284,6 +284,8 @@ ensure_movies_name_table()
 
 
 
+
+
 # =============================
 # ENSURE BOT_ORDER_ITEMS TABLE STRUCTURE
 # =============================
@@ -343,8 +345,9 @@ def ensure_bot_order_items_table():
                     f"✅ bot_order_items column '{column_name}' already exists — SKIPPED"
                 )
 
-        # Required column
+        # Required columns
         ensure_column("file_name", "TEXT")
+        ensure_column("group_key", "TEXT")
 
         chat_conn.commit()
 
@@ -1145,6 +1148,7 @@ ADD COLUMN IF NOT EXISTS checker_message_id BIGINT
 
 
 
+
 # =========================
 # BOT_ORDER_ITEMS TABLE
 # =========================
@@ -1163,6 +1167,8 @@ CREATE TABLE IF NOT EXISTS bot_order_items (
 
     file_name TEXT,
 
+    group_key TEXT,
+
     price INTEGER DEFAULT 0,
 
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1170,6 +1176,14 @@ CREATE TABLE IF NOT EXISTS bot_order_items (
     UNIQUE(order_id, item_id)
 )
 """)
+
+# Add group_key to existing table without deleting old records
+chat_cur.execute("""
+ALTER TABLE bot_order_items
+ADD COLUMN IF NOT EXISTS group_key TEXT
+""")
+
+
 
 
 # ================= USER ACCESS CONTROL TABLE =================
@@ -4942,8 +4956,6 @@ def movies_name_channel_handler(m):
 
 
 
-
-
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -4962,7 +4974,6 @@ def movies_name_channel_handler(m):
 #     business identities (task UUID, order UUID/TEXT ID, Telegram IDs),
 #     never the shifted archive-only serial IDs.
 #   * Do not create/delete/poll tasks. This file is backup-only.
-#   * Telegram group receives only final success, no-change, or failure reports.
 #
 # INTEGRATION
 #   Paste this complete system into ChatBotnew.py at module level, after bot
@@ -5353,7 +5364,7 @@ def _backup_table_columns(conn, schema_name, table_name):
     try:
         cur.execute("""
             SELECT column_name, data_type, udt_name, is_nullable,
-                   column_default, is_identity, identity_generation,
+                   column_default, is_identity, identity_generation, is_generated,
                    ordinal_position
             FROM information_schema.columns
             WHERE table_schema=%s AND table_name=%s
@@ -5389,19 +5400,19 @@ def _backup_is_auto_column(column_meta):
 
 
 def _backup_destination_key_is_unique(destination_conn, schema_name, table_name, key_columns):
-    """Verify that a destination key can safely identify one row without a PK constraint."""
+    """Check that destination columns are non-NULL and unique without changing data."""
     if not key_columns:
         return False
     cur = destination_conn.cursor()
     try:
         null_test = sql.SQL(" OR ").join(
-            sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in key_columns
+            sql.SQL("{} IS NULL").format(sql.Identifier(c)) for c in key_columns
         )
         cur.execute(sql.SQL("SELECT 1 FROM {}.{} WHERE {} LIMIT 1").format(
             sql.Identifier(schema_name), sql.Identifier(table_name), null_test))
         if cur.fetchone():
             return False
-        group_cols = sql.SQL(",").join(sql.Identifier(col) for col in key_columns)
+        group_cols = sql.SQL(",").join(sql.Identifier(c) for c in key_columns)
         cur.execute(sql.SQL("SELECT 1 FROM {}.{} GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1").format(
             sql.Identifier(schema_name), sql.Identifier(table_name), group_cols))
         return cur.fetchone() is None
@@ -5434,38 +5445,33 @@ def _backup_schema_check(source_conn, destination_conn, schema_name, table_name)
         and set(src_names) >= {"order_id", "user_id", "message_id"}
         and (not src_pk or not dst_pk)
     )
-    # Some legacy BACK DB tables were created without carrying over the
-    # source PRIMARY KEY. For tables with a configured stable natural key,
-    # allow this specific case: rows are matched/updated by that natural key,
-    # while SERIAL IDs are still archived in the +10000 range via row map.
-    natural_key_columns = {
-        "box_office_movies": ["movie_name_year"],
-        "models": ["model_name"],
-        "apis": ["api_key"],
-        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
-    }
-    safe_natural_key_fallback = (
+    # Keep destination-only legacy columns (for example group_key). Never
+    # drop them or their existing values. If such a column is NOT NULL and has
+    # no default, relax only that constraint so source rows can be inserted
+    # without inventing a value that does not exist in All Chat.
+    relax_extra = []
+    unsafe_extra = []
+    for extra_name in extra:
+        meta = dst_by_name[extra_name]
+        generated = meta.get("is_generated") not in (None, "", "NEVER")
+        has_value_generator = bool(meta.get("column_default") or
+                                   meta.get("is_identity") == "YES" or generated)
+        if meta.get("is_nullable") == "NO" and not has_value_generator:
+            relax_extra.append(extra_name)
+
+    missing_pk_safe = (
         bool(src_pk) and not dst_pk
-        and table_name in natural_key_columns
-        and all(col in src_names and col in dst_names
-                for col in natural_key_columns[table_name])
+        and all(c in src_names and c in dst_names for c in src_pk)
+        and _backup_destination_key_is_unique(destination_conn, schema_name, table_name, src_pk)
     )
-    # Older BACK DB tables may have the same PK column(s) and data types but
-    # lack the PRIMARY KEY constraint. Permit this only after proving the
-    # existing destination values are non-NULL and unique. Row identity remains
-    # the source PK and SERIAL archive IDs still use the +10000 mapping.
-    safe_missing_pk_fallback = (
-        bool(src_pk) and not dst_pk
-        and all(col in src_names and col in dst_names for col in src_pk)
-        and _backup_destination_key_is_unique(destination_conn, schema_name,
-                                              table_name, src_pk)
-    )
-    if missing or extra or type_mismatch or (pk_mismatch and not (
-            ledger_pk_compatible or safe_natural_key_fallback or safe_missing_pk_fallback)):
+    if missing or unsafe_extra or type_mismatch or (pk_mismatch and not (
+            ledger_pk_compatible or missing_pk_safe)):
         raise BackupSchemaError(
             f"Schema mismatch {schema_name}.{table_name}; missing={missing}; "
-            f"extra={extra}; type_mismatch={type_mismatch}; "
-            f"source_pk={src_pk}; back_pk={dst_pk}"
+            f"extra={extra}; unsafe_extra={unsafe_extra}; type_mismatch={type_mismatch}; "
+            f"source_pk={src_pk}; back_pk={dst_pk}. "
+            "Safe extra nullable/default columns are preserved; missing destination "
+            "PK is accepted only when source-PK values are unique and non-NULL."
         )
     # Match source nullability when source permits NULL. This is a safe
     # relaxation and prevents a BACK DB NOT NULL constraint from rejecting
@@ -5474,10 +5480,11 @@ def _backup_schema_check(source_conn, destination_conn, schema_name, table_name)
     relax = [x["column_name"] for x in src
              if x.get("is_nullable") == "YES"
              and dst_by_name.get(x["column_name"], {}).get("is_nullable") == "NO"]
+    relax.extend(relax_extra)
     if relax:
         cur = destination_conn.cursor()
         try:
-            for col_name in relax:
+            for col_name in dict.fromkeys(relax):
                 cur.execute(sql.SQL("ALTER TABLE {}.{} ALTER COLUMN {} DROP NOT NULL").format(
                     sql.Identifier(schema_name), sql.Identifier(table_name), sql.Identifier(col_name)))
             destination_conn.commit()
@@ -5573,38 +5580,9 @@ def _backup_max_pk(destination_conn, schema_name, table_name, pk_column):
         cur.close()
 
 
-def _backup_pg_value(value, column_meta=None):
-    """Adapt JSON/JSONB values without flattening or losing nested content.
-
-    psycopg2 cannot adapt a raw Python dict.  JSON/JSONB columns must be sent
-    through psycopg2.extras.Json.  Lists/tuples are wrapped only when the
-    source column is JSON/JSONB, so native PostgreSQL array columns keep their
-    normal psycopg2 adaptation behavior.
-    """
-    meta = column_meta or {}
-    data_type = str(meta.get("data_type") or "").lower()
-    udt_name = str(meta.get("udt_name") or "").lower()
-    is_json_column = data_type in ("json", "jsonb") or udt_name in ("json", "jsonb")
-
-    if is_json_column or isinstance(value, dict):
-        if value is None:
-            return None
-        return Json(
-            value,
-            dumps=lambda obj: json.dumps(
-                obj, ensure_ascii=False, separators=(",", ":"), default=str
-            ),
-        )
-    return value
-
-
 def _backup_upsert_row(destination_conn, schema_name, table_name,
-                       columns, pk_columns, row_data, backup_key_values,
-                       column_meta=None):
+                       columns, pk_columns, row_data, backup_key_values):
     values = dict(row_data)
-    meta_by_name = {item.get("column_name"): item for item in (column_meta or [])}
-    adapted_values = {name: _backup_pg_value(values.get(name), meta_by_name.get(name))
-                      for name in columns}
     if pk_columns:
         values.update(backup_key_values)
         names = list(columns)
@@ -5624,22 +5602,16 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
             placeholders, conflict_sql)
         cur = destination_conn.cursor()
         try:
-            cur.execute(query, [adapted_values.get(n) for n in names])
+            cur.execute(query, [values.get(n) for n in names])
             return cur.rowcount
         finally:
             cur.close()
 
-    # No declared destination primary key: use the configured stable natural
-    # identity, not the archive SERIAL id stored alongside it in the map.
-    natural_keys = {
-        "box_office_movies": ["movie_name_year"],
-        "models": ["model_name"],
-        "apis": ["api_key"],
-        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
-    }
-    configured = natural_keys.get(table_name, [])
-    key_cols = (configured if configured and all(k in backup_key_values for k in configured)
-                else list(backup_key_values.keys()))
+    # No destination PRIMARY KEY: use the validated logical identity columns.
+    # Merge archive IDs into the row before either INSERT or UPDATE; otherwise
+    # a shifted SERIAL id could accidentally be written back as the source id.
+    values.update(backup_key_values)
+    key_cols = list(backup_key_values.keys())
     where_sql = sql.SQL(" AND ").join(
         sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(n)) for n in key_cols)
     cur = destination_conn.cursor()
@@ -5655,15 +5627,14 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
                     sql.SQL("{}=%s").format(sql.Identifier(n)) for n in update_cols)
                 cur.execute(sql.SQL("UPDATE {}.{} SET {} WHERE {}").format(
                     sql.Identifier(schema_name), sql.Identifier(table_name), set_sql, where_sql),
-                    [adapted_values.get(n) for n in update_cols] +
-                    [_backup_pg_value(backup_key_values[n], meta_by_name.get(n)) for n in key_cols])
+                    [values.get(n) for n in update_cols] + [backup_key_values[n] for n in key_cols])
             return 2
         names = list(columns)
         cur.execute(sql.SQL("INSERT INTO {}.{} ({}) VALUES ({})").format(
             sql.Identifier(schema_name), sql.Identifier(table_name),
             sql.SQL(",").join(sql.Identifier(n) for n in names),
             sql.SQL(",").join(sql.Placeholder() for _ in names)),
-            [adapted_values.get(n) for n in names])
+            [values.get(n) for n in names])
         return 1
     finally:
         cur.close()
@@ -5693,47 +5664,29 @@ def _backup_process_table(source_conn, destination_conn, generation,
     source_pk = _backup_table_pk(source_conn, schema_name, table_name)
     destination_pk = _backup_table_pk(destination_conn, schema_name, table_name)
     pk = list(source_pk)
-    key_cols = _backup_logical_key_columns(table_name, columns, source_pk)
     write_pk = list(source_pk)
     if destination_pk != source_pk:
-        natural_key_tables = {
-            "box_office_movies": ["movie_name_year"],
-            "models": ["model_name"],
-            "apis": ["api_key"],
-            "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
-        }
-        can_use_natural_key = (
-            bool(source_pk) and not destination_pk
-            and table_name in natural_key_tables
-            and all(col in columns for col in natural_key_tables[table_name])
-        )
-        ledger_compatible = (
-            table_name == "bot_order_payment_messages"
-            and set(columns) >= {"order_id", "user_id", "message_id"}
-            and (not destination_pk or not source_pk)
-        )
-        safe_missing_pk_fallback = (
-            bool(source_pk) and not destination_pk
-            and all(col in columns for col in source_pk)
-            and _backup_destination_key_is_unique(destination_conn, schema_name,
-                                                  table_name, source_pk)
-        )
-        if can_use_natural_key or ledger_compatible or safe_missing_pk_fallback:
-            # Keep source_pk for +10000 ID generation and identity mapping,
-            # but do not use ON CONFLICT(source PK) when BACK DB has no PK.
+        if (source_pk and not destination_pk
+                and _backup_destination_key_is_unique(destination_conn, schema_name,
+                                                      table_name, source_pk)):
+            # The legacy archive table has no PK constraint, but its id values
+            # uniquely identify rows. Keep source id as logical identity while
+            # using guarded SELECT/UPDATE/INSERT instead of ON CONFLICT.
             write_pk = []
-            if ledger_compatible:
-                pk = []
-                key_cols = _backup_logical_key_columns(table_name, columns, pk)
+        elif (table_name == "bot_order_payment_messages" and
+              set(columns) >= {"order_id", "user_id", "message_id"} and
+              (not destination_pk or not source_pk)):
+            pk = []
+            write_pk = []
         else:
             raise BackupSchemaError(
                 f"Primary-key mismatch {schema_name}.{table_name}: "
-                f"source={source_pk}, back={destination_pk}; "
-                "destination key is absent, nullable, or duplicated")
+                f"source={source_pk}, back={destination_pk}")
+    key_cols = _backup_logical_key_columns(table_name, columns, pk)
 
     auto_pk = None
-    if len(source_pk) == 1:
-        pk_meta = next((x for x in source_meta if x["column_name"] == source_pk[0]), None)
+    if len(pk) == 1:
+        pk_meta = next((x for x in source_meta if x["column_name"] == pk[0]), None)
         if pk_meta and _backup_is_auto_column(pk_meta) and pk_meta.get("data_type") in (
             "smallint", "integer", "bigint"):
             auto_pk = pk[0]
@@ -5841,8 +5794,7 @@ def _backup_process_table(source_conn, destination_conn, generation,
 
                 affected = _backup_upsert_row(
                     destination_conn, schema_name, table_name,
-                    columns, write_pk, backup_row, backup_key,
-                    column_meta=source_meta)
+                    columns, write_pk, backup_row, backup_key)
                 if affected == 1:
                     inserted += 1
                 elif affected == 2:
@@ -6026,7 +5978,6 @@ def run_back_db_backup(bot_instance):
     table_counts = {}
     table_results = {}
     stage = "starting"
-    current_table = None
     try:
         stage = "connecting_to_all_chat_db"
         source_conn = _backup_connect_source()
@@ -6109,11 +6060,19 @@ def run_back_db_backup(bot_instance):
         any_changes = bool(changed_tables)
         if any_changes:
             stage = "copying_rows_to_back_db"
+            report = [
+                "BACKUP STARTED ⏳",
+                f"Time: {started_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+                f"Source generation: {generation}",
+                "",
+                "ALL CHAT DB ROW COUNTS:"
+            ]
+            report.extend(f"{name}: {count:,}" for name, count in table_counts.items())
+            _backup_notify(bot_instance, "\n".join(report))
             report_started = True
 
             for t in tables:
                 schema_name, table_name = t["schema_name"], t["table_name"]
-                current_table = f"{schema_name}.{table_name}"
                 src_meta, dst_meta = schema_cache[(schema_name, table_name)]
                 result = _backup_process_table(
                     source_conn, destination_conn, generation,
@@ -6156,15 +6115,26 @@ def run_back_db_backup(bot_instance):
             finally:
                 cur.close()
             logging.info("BACKUP CHECK COMPLETE: no new or changed rows")
+            report_lines = [
+                "ALL CHAT → BACK DB BACKUP CHECK COMPLETED ✅",
+                f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+                f"Tables included: {len(tables)} | Excluded: movies_name",
+                f"Total All Chat rows scanned: {totals['rows_seen']:,}",
+                "No new or changed rows needed copying.",
+                "",
+                "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED):"
+            ]
             for t in tables:
                 schema_name, table_name = t["schema_name"], t["table_name"]
                 key = f"{schema_name}.{table_name}"
                 back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
                 source_count = table_counts.get(key, 0)
+                report_lines.append(f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | New: 0 | Updated: 0")
                 table_results[key] = {"all_chat_rows": source_count, "back_db_rows": back_count,
                                       "inserted": 0, "updated": 0, "unchanged": source_count}
+            group_result = _backup_send_group_report_chunks(bot_instance, report_lines)
             return {"status": "no_changes", "stage": stage,
-                    **totals, "table_counts": table_counts,
+                    "group_report": group_result, **totals, "table_counts": table_counts,
                     "table_results": table_results}
 
         stage = "writing_backup_run_log"
@@ -6187,15 +6157,14 @@ def run_back_db_backup(bot_instance):
         finally:
             cur.close()
 
-        interval_seconds = _backup_interval_seconds()
-        next_run_at = datetime.now().astimezone() + __import__("datetime").timedelta(seconds=interval_seconds)
         finish = [
-            "🟢 ALL CHAT → BACK DB BACKUP",
-            "━━━━━━━━━━━━━━━━━━",
-            f"📊 TABLES: {len(tables)} | 📦 ALL CHAT ROWS: {totals['rows_seen']:,}",
-            f"🆕 NEW: {totals['inserted']:,} | 🔄 UPDATED: {totals['updated']:,} | ✅ SAME: {totals['unchanged']:,}",
+            "ALL CHAT → BACK DB BACKUP COMPLETED SUCCESSFULLY ✅",
+            f"Finished: {completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+            f"Tables included: {len(tables)} | Excluded: movies_name",
+            f"Total All Chat rows scanned: {totals['rows_seen']:,}",
+            f"New rows copied: {totals['inserted']:,} | Updated: {totals['updated']:,} | Unchanged: {totals['unchanged']:,}",
             "",
-            "📋 TABLES (ALL CHAT = BACK DB):"
+            "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED | UNCHANGED):"
         ]
         for t in tables:
             schema_name, table_name = t["schema_name"], t["table_name"]
@@ -6204,17 +6173,10 @@ def run_back_db_backup(bot_instance):
             source_count = table_counts.get(key, 0)
             back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
             finish.append(
-                f"🟢 {table_name} ({source_count:,}) = {table_name} ({back_count:,}) | "
-                f"NEW {result.get('inserted', 0):,} · UPDATED {result.get('updated', 0):,} · "
-                f"SAME {result.get('unchanged', 0):,}"
+                f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | "
+                f"New: {result.get('inserted', 0):,} | Updated: {result.get('updated', 0):,} | "
+                f"Unchanged: {result.get('unchanged', 0):,}"
             )
-        finish.extend([
-            "━━━━━━━━━━━━━━━━━━",
-            "✅ BACKUP COMPLETED",
-            f"🕒 Time: {completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-            f"⏭ Next: {next_run_at.strftime('%Y-%m-%d %H:%M:%S %Z')}",
-            "🚫 Excluded: movies_name"
-        ])
         group_result = _backup_send_group_report_chunks(bot_instance, finish)
         return {"status": "success", "stage": "completed",
                 "group_report": group_result, **totals, "table_counts": table_counts,
@@ -6227,20 +6189,17 @@ def run_back_db_backup(bot_instance):
                 destination_conn.rollback()
             except Exception:
                 pass
-        logging.error("Backup failed at stage=%s table=%s: %r", stage, current_table, exc)
-        try:
-            error_lines = [
-                "🔴 BACKUP FAILED",
-                "━━━━━━━━━━━━━━━━━━",
-                f"🕒 Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-                f"⚠️ Stage: {stage}",
-                f"❌ Table: {current_table or 'Not reached'}",
-                f"Error: {type(exc).__name__}: {str(exc)[:1800]}",
-                "No successful completion is being reported."
-            ]
-            _backup_notify(bot_instance, "\n".join(error_lines))
-        except Exception:
-            logging.exception("BACKUP FAILURE REPORT COULD NOT BE SENT")
+        if report_started:
+            try:
+                _backup_notify(bot_instance, f"BACKUP FAILED ❌\nTime: {datetime.now().astimezone()}\nError: {str(exc)[:2500]}")
+            except Exception:
+                logging.exception("BACKUP FAILURE REPORT COULD NOT BE SENT")
+        else:
+            logging.error("Backup check/copy failed before a change was detected: %r", exc)
+            try:
+                _backup_notify(bot_instance, f"BACKUP CHECK FAILED ❌\nTime: {datetime.now().astimezone()}\nError: {str(exc)[:2500]}")
+            except Exception:
+                logging.exception("BACKUP CHECK FAILURE REPORT COULD NOT BE SENT")
         return {"status": "error", "stage": stage,
                 "error_type": type(exc).__name__, "error": str(exc), **totals}
     finally:
@@ -6280,52 +6239,95 @@ def _backup_interval_seconds():
 
 
 def _backup_scheduler_loop(bot_instance):
-    """Quiet scheduler: only final success, no-work, or error reports go to the group."""
     interval = _backup_interval_seconds()
     if interval <= 0:
         logging.info("BACKUP DISABLED: BACKUP_HOUR=0 and BACKUP_MINS=0")
+        _backup_admin_notify(bot_instance, "BACKUP DISABLED: both BACKUP_HOUR and BACKUP_MINS are 0.")
         return
 
-    logging.info("BACKUP scheduler active; interval=%s seconds", interval)
+    next_run = datetime.now().astimezone() + __import__("datetime").timedelta(seconds=interval)
+    logging.info("BACKUP scheduler started; interval=%s seconds; first run=%s", interval, next_run)
     while not _BACKUP_STOP_EVENT.wait(interval):
+        due_at = datetime.now().astimezone()
+        platform = _backup_platform_details()
+        due_message = (
+            "BACKUP SCHEDULE TIME REACHED ⏰\n"
+            f"Scheduled interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+            f"Due/entered at: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            "Status: BACKUP PROCESS ENTERED; beginning database connections.\n"
+            f"Render detected: {platform['render']} | Host: {platform['host']}"
+        )
+        admin_due = _backup_admin_notify(bot_instance, due_message)
+        group_start = _backup_group_send_test(
+            bot_instance,
+            "BACKUP STARTED ⏳\n"
+            f"Time: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Interval: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+            "Connecting to All Chat DB and Back DB..."
+        )
         try:
             result = run_back_db_backup(bot_instance)
             finished_at = datetime.now().astimezone()
-            next_run_at = finished_at + __import__("datetime").timedelta(seconds=interval)
-
-            if result.get("status") == "no_changes":
-                message = (
-                    "ℹ️ NO BACKUP NOW\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"🕒 Time: {finished_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                    f"⏭ Next: {next_run_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                    "✅ All tables checked; Back DB is already up to date."
+            if result.get("status") == "error":
+                outcome = (
+                    "BACKUP FAILED ❌\n"
+                    f"Stage: {result.get('stage')}\n"
+                    f"Error type: {result.get('error_type')}\n"
+                    f"Error: {str(result.get('error'))[:2200]}"
                 )
-                _backup_notify(bot_instance, message)
+            elif result.get("status") == "no_changes":
+                outcome = (
+                    "BACKUP CHECK COMPLETED — NO CHANGES ℹ️\n"
+                    "The schedule worked and both database checks completed; no rows needed copying."
+                )
             elif result.get("status") == "success":
-                # Detailed per-table success report was already sent by run_back_db_backup.
-                logging.info("BACKUP cycle completed successfully: %s", result)
-            elif result.get("status") == "error":
-                # The backup function already sent the single final error report.
-                logging.error("BACKUP cycle failed: stage=%s error=%s", result.get("stage"), result.get("error"))
-            elif result.get("status") == "skipped":
-                logging.warning("BACKUP cycle skipped: %s", result.get("reason"))
+                outcome = (
+                    "BACKUP COMPLETED SUCCESSFULLY ✅\n"
+                    f"Tables: {result.get('tables')} | Scanned: {result.get('rows_seen')}\n"
+                    f"Inserted: {result.get('inserted')} | Updated: {result.get('updated')} | Unchanged: {result.get('unchanged')}"
+                )
+            else:
+                outcome = f"BACKUP DID NOT RUN FULLY ⚠️\nResult: {result}"
+            group_result = result.get("group_report") or {
+                "ok": bool(_BACKUP_LAST_GROUP_SEND_OK),
+                "error": _BACKUP_LAST_GROUP_SEND_ERROR,
+            }
+            group_status = "SUCCESS" if group_result.get("ok") else "FAILED"
+            group_error = group_result.get("error") or "None"
+            admin_message = (
+                "BACKUP DIAGNOSTIC REPORT 📋\n"
+                f"Scheduled time reached: YES\n"
+                f"Backup function entered: YES\n"
+                f"Started: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                f"Finished: {finished_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                f"Interval setting: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+                f"All Chat DB: {'CONNECTED/READ' if result.get('status') != 'error' or result.get('stage') != 'connecting_to_all_chat_db' else 'CONNECTION FAILED'}\n"
+                f"Back DB: {'CONNECTED/USED' if result.get('stage') not in ('connecting_to_all_chat_db','reading_all_chat_generation','connecting_to_back_db') else ('CONNECTION FAILED' if result.get('stage') == 'connecting_to_back_db' else 'NOT REACHED')}\n"
+                f"Group send: {group_status}\nGroup error: {group_error}\n"
+                f"Admin due report sent: {'YES' if admin_due.get('ok') else 'NO'}\n"
+                f"Render detected: {platform['render']}\nHost: {platform['host']}\n"
+                f"Python: {platform['python']} | Timezone: {platform['timezone']}\n\n"
+                f"{outcome}"
+            )
+            admin_result = _backup_admin_notify(bot_instance, admin_message)
+            if not admin_result.get("ok"):
+                logging.error("BACKUP FINAL ADMIN REPORT FAILED: %s", admin_result.get("error"))
         except Exception as exc:
             logging.exception("UNHANDLED BACKUP SCHEDULER ERROR")
-            try:
-                _backup_notify(
-                    bot_instance,
-                    "🔴 BACKUP FAILED\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"🕒 Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                    f"❌ Scheduler error: {type(exc).__name__}: {str(exc)[:1800]}"
-                )
-            except Exception:
-                logging.exception("SCHEDULER FAILURE MESSAGE COULD NOT BE SENT")
+            _backup_admin_notify(
+                bot_instance,
+                "BACKUP SCHEDULER CRASH/EXCEPTION ❌\n"
+                f"Time: {datetime.now().astimezone()}\n"
+                f"Error: {type(exc).__name__}: {str(exc)[:2200]}\n"
+                f"Group start message: {'SUCCESS' if group_start.get('ok') else 'FAILED'}\n"
+                f"Group error: {group_start.get('error') or 'None'}\n"
+                f"Render detected: {platform['render']} | Host: {platform['host']}"
+            )
+            _BACKUP_STOP_EVENT.wait(BACKUP_RETRY_SECONDS)
 
 
 def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url=None):
-    """Start the quiet periodic backup after bot and DB URLs are ready."""
+    """Start diagnostics + periodic backup after bot and DB URLs are ready."""
     global _BACKUP_THREAD, _BACKUP_SOURCE_URL_OVERRIDE, _BACKUP_DESTINATION_URL_OVERRIDE
     global _BACKUP_SCHEDULER_STARTED_AT
     with _BACKUP_THREAD_LOCK:
@@ -6339,16 +6341,37 @@ def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url
             _BACKUP_DESTINATION_URL_OVERRIDE = str(back_db_url)
         if interval <= 0:
             logging.info("Automatic backup disabled by settings")
+            _backup_admin_notify(bot_instance, "BACKUP NOT STARTED: BACKUP_HOUR=0 and BACKUP_MINS=0.")
             return False
         if bot_instance is None:
             raise ValueError("Pass the Telegram bot object: start_backup_scheduler(bot)")
 
+        # The private admin ID is required for diagnostics. Accept either
+        # BACKUP_ADMIN_ID or the bot's existing ADMIN_ID/OWNER_ID setting.
+        targets = _backup_admin_targets()
+        if not targets:
+            logging.error("No admin ID found. Define ADMIN_ID or BACKUP_ADMIN_ID to receive diagnostics.")
         if not BACKUP_REPORT_GROUP_ID:
             raise ValueError("Set BACKUP_REPORT_GROUP_ID to the backup report group ID")
 
         _BACKUP_STOP_EVENT.clear()
         _BACKUP_SCHEDULER_STARTED_AT = datetime.now().astimezone()
+        platform = _backup_platform_details()
         next_run = _BACKUP_SCHEDULER_STARTED_AT + __import__("datetime").timedelta(seconds=interval)
+        startup_message = (
+            "BACKUP SCHEDULER STARTED ✅\n"
+            f"Started: {_BACKUP_SCHEDULER_STARTED_AT.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+            f"Next scheduled run: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Report group ID: {BACKUP_REPORT_GROUP_ID}\n"
+            f"Render detected: {platform['render']} | Host: {platform['host']}\n"
+            "The first backup runs after the full interval, not immediately."
+        )
+        admin_result = _backup_admin_notify(bot_instance, startup_message)
+        if not admin_result.get("ok"):
+            # Do not disable database backup just because the private admin
+            # diagnostic message could not be delivered. Keep the failure in logs.
+            logging.error("Scheduler started without startup admin delivery: %s", admin_result.get("error"))
 
         _BACKUP_THREAD = threading.Thread(
             target=_backup_scheduler_loop,
@@ -6411,11 +6434,28 @@ def _backup_auto_bootstrap():
                     source_url,
                     destination_url,
                 )
+                message = (
+                    "BACKUP AUTO-START CHECK ✅\n"
+                    f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    f"Scheduler start result: {started}\n"
+                    f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
+                    "The scheduler will send a diagnostic report when each scheduled run begins."
+                )
+                _backup_admin_notify(main_bot, message)
                 logging.info("BACKUP automatic bootstrap completed; started=%s", started)
                 return
             except Exception as exc:
                 last_reason = f"{type(exc).__name__}: {exc}"
                 logging.exception("BACKUP AUTOMATIC STARTUP FAILED")
+                if main_bot is not None:
+                    _backup_admin_notify(
+                        main_bot,
+                        "BACKUP AUTO-START FAILED ❌\n"
+                        f"Time: {datetime.now().astimezone()}\n"
+                        f"Error: {last_reason[:2500]}\n"
+                        f"Interval settings: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
+                        f"Report group ID configured: {'YES' if BACKUP_REPORT_GROUP_ID else 'NO'}"
+                    )
                 return
 
         last_reason = "Waiting for: " + ", ".join(missing)
@@ -6424,6 +6464,15 @@ def _backup_auto_bootstrap():
         waited += check_every_seconds
 
     logging.error("BACKUP AUTO-START ABORTED after %s seconds: %s", max_wait_seconds, last_reason)
+    main_bot = globals().get("bot")
+    if main_bot is not None:
+        _backup_admin_notify(
+            main_bot,
+            "BACKUP AUTO-START ABORTED ❌\n"
+            f"Waited: {max_wait_seconds} seconds\n"
+            f"Reason: {last_reason or 'main bot/database settings were not ready'}\n"
+            "Check that this complete backup system is pasted at module level AFTER bot and DB URL definitions."
+        )
 
 
 def start_backup_auto_on_import():
@@ -6451,10 +6500,6 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
-
-
-
-
 
 
 
