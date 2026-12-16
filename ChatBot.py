@@ -4958,7 +4958,6 @@ def movies_name_channel_handler(m):
 
 
 
-
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5589,6 +5588,13 @@ def _backup_max_pk(destination_conn, schema_name, table_name, pk_column):
         cur.close()
 
 
+def _backup_adapt_db_value(value):
+    """Adapt Python JSON objects for psycopg2 instead of passing dict directly."""
+    if isinstance(value, dict):
+        return Json(value, dumps=lambda obj: json.dumps(obj, default=str))
+    return value
+
+
 def _backup_upsert_row(destination_conn, schema_name, table_name,
                        columns, pk_columns, row_data, backup_key_values):
     values = dict(row_data)
@@ -5611,7 +5617,7 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
             placeholders, conflict_sql)
         cur = destination_conn.cursor()
         try:
-            cur.execute(query, [values.get(n) for n in names])
+            cur.execute(query, [_backup_adapt_db_value(values.get(n)) for n in names])
             return cur.rowcount
         finally:
             cur.close()
@@ -5636,14 +5642,14 @@ def _backup_upsert_row(destination_conn, schema_name, table_name,
                     sql.SQL("{}=%s").format(sql.Identifier(n)) for n in update_cols)
                 cur.execute(sql.SQL("UPDATE {}.{} SET {} WHERE {}").format(
                     sql.Identifier(schema_name), sql.Identifier(table_name), set_sql, where_sql),
-                    [values.get(n) for n in update_cols] + [backup_key_values[n] for n in key_cols])
+                    [_backup_adapt_db_value(values.get(n)) for n in update_cols] + [backup_key_values[n] for n in key_cols])
             return 2
         names = list(columns)
         cur.execute(sql.SQL("INSERT INTO {}.{} ({}) VALUES ({})").format(
             sql.Identifier(schema_name), sql.Identifier(table_name),
             sql.SQL(",").join(sql.Identifier(n) for n in names),
             sql.SQL(",").join(sql.Placeholder() for _ in names)),
-            [values.get(n) for n in names])
+            [_backup_adapt_db_value(values.get(n)) for n in names])
         return 1
     finally:
         cur.close()
@@ -6516,6 +6522,15 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
+
+
+
+
+
+
+
+
+
 
 
 
