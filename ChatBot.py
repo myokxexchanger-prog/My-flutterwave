@@ -4956,6 +4956,9 @@ def movies_name_channel_handler(m):
 
 
 
+
+
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -4964,6 +4967,8 @@ def movies_name_channel_handler(m):
 #   * EXCLUDE movies_name (it lives permanently in BACK DB).
 #   * Copy every row and every column; never delete BACK DB rows.
 #   * Detect inserts and updates using row fingerprints.
+#   * Reconcile user_access_control by its UNIQUE(control_type) key, avoiding
+#     duplicate GLOBAL rows while preserving an existing archive row ID.
 #   * Keep stable UUID/TEXT/natural keys unchanged.
 #   * Move SERIAL/BIGSERIAL archive IDs into a separate range:
 #       first archive ID = source ID + 10000 (minimum 10001)
@@ -5540,6 +5545,10 @@ def _backup_logical_key_columns(table_name, columns, pk_columns):
         "models": ["model_name"],
         "apis": ["api_key"],
         "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+        # This table has a separate UNIQUE(control_type) constraint in the
+        # application schema. Use it as the archive's logical identity so an
+        # existing GLOBAL row is updated instead of inserted a second time.
+        "user_access_control": ["control_type"],
     }
     wanted = natural.get(table_name)
     if wanted and all(x in columns for x in wanted):
@@ -5683,6 +5692,13 @@ def _backup_process_table(source_conn, destination_conn, generation,
                 f"Primary-key mismatch {schema_name}.{table_name}: "
                 f"source={source_pk}, back={destination_pk}")
     key_cols = _backup_logical_key_columns(table_name, columns, pk)
+
+    # user_access_control has UNIQUE(control_type) in addition to its row PK.
+    # A normal INSERT ... ON CONFLICT(primary_key) does not handle a conflict
+    # on that separate constraint. Use guarded natural-key UPDATE/INSERT for
+    # this table; its archive ID is retained in backup_key and reused below.
+    if table_name == "user_access_control" and "control_type" in columns:
+        write_pk = []
 
     auto_pk = None
     if len(pk) == 1:
@@ -6500,8 +6516,6 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
-
-
 
 
 
