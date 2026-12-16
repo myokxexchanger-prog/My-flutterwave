@@ -1172,6 +1172,63 @@ CREATE TABLE IF NOT EXISTS bot_order_items (
 """)
 
 
+# ================= USER ACCESS CONTROL TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS public.user_access_control (
+    id BIGSERIAL PRIMARY KEY,
+    control_type TEXT NOT NULL,
+    user_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    restriction_type TEXT,
+    blocked_until TIMESTAMPTZ,
+    reason TEXT,
+    bot_mode TEXT DEFAULT 'ON',
+    response_mode TEXT DEFAULT 'NOTIFY',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+
+    CONSTRAINT user_access_control_type_check
+    CHECK (control_type IN ('USER', 'GLOBAL')),
+
+    CONSTRAINT user_access_control_status_check
+    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+
+    CONSTRAINT user_access_control_restriction_check
+    CHECK (
+        restriction_type IS NULL
+        OR restriction_type IN ('TEMPORARY', 'PERMANENT')
+    ),
+
+    CONSTRAINT user_access_control_bot_mode_check
+    CHECK (bot_mode IN ('ON', 'OFF')),
+
+    CONSTRAINT user_access_control_response_check
+    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+)
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_global_unique
+ON public.user_access_control (control_type)
+WHERE control_type = 'GLOBAL'
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+user_access_control_user_unique
+ON public.user_access_control (user_id)
+WHERE control_type = 'USER'
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS
+user_access_control_blocked_until_idx
+ON public.user_access_control (blocked_until)
+""")
+
+
 # ================= SAVE ALL CHAT TABLES =================
 
 chat_conn.commit()
@@ -1607,6 +1664,64 @@ try:
     CREATE INDEX IF NOT EXISTS idx_apis_disabled_at
     ON apis (disabled_at)
     WHERE status = 'OFF'
+    """)
+
+    # ========================================================
+    # USER ACCESS CONTROL TABLE
+    # ========================================================
+
+    back_cur.execute("""
+    CREATE TABLE IF NOT EXISTS public.user_access_control (
+        id BIGSERIAL PRIMARY KEY,
+        control_type TEXT NOT NULL,
+        user_id BIGINT,
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        restriction_type TEXT,
+        blocked_until TIMESTAMPTZ,
+        reason TEXT,
+        bot_mode TEXT DEFAULT 'ON',
+        response_mode TEXT DEFAULT 'NOTIFY',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+
+        CONSTRAINT user_access_control_type_check
+        CHECK (control_type IN ('USER', 'GLOBAL')),
+
+        CONSTRAINT user_access_control_status_check
+        CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+
+        CONSTRAINT user_access_control_restriction_check
+        CHECK (
+            restriction_type IS NULL
+            OR restriction_type IN ('TEMPORARY', 'PERMANENT')
+        ),
+
+        CONSTRAINT user_access_control_bot_mode_check
+        CHECK (bot_mode IN ('ON', 'OFF')),
+
+        CONSTRAINT user_access_control_response_check
+        CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+    )
+    """)
+
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS
+    user_access_control_global_unique
+    ON public.user_access_control (control_type)
+    WHERE control_type = 'GLOBAL'
+    """)
+
+    back_cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS
+    user_access_control_user_unique
+    ON public.user_access_control (user_id)
+    WHERE control_type = 'USER'
+    """)
+
+    back_cur.execute("""
+    CREATE INDEX IF NOT EXISTS
+    user_access_control_blocked_until_idx
+    ON public.user_access_control (blocked_until)
     """)
 
     # ========================================================
@@ -2139,6 +2254,16 @@ FLW_BASE = "https://api.flutterwave.com/v3"
 
 
 
+BACKUP_HOUR = 0
+BACKUP_MINS = 2
+
+BACKUP_REPORT_GROUP_ID = -1005751862374
+
+
+
+
+
+
 VIP_GROUP_ID = -1003656360408
 
 # === PAYMENTS / STORAGE ===
@@ -2163,427 +2288,6 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ========= BOT =========
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
-
-
-
-
-# ============================================================
-# MOVIES_NAME AUTO BACKUP
-# ALL CHAT DB -> BACK DB
-#
-# EXACT ROW COPY
-# PRESERVE ID, GROUP_KEY AND ALL VALUES
-# NEVER OVERWRITE EXISTING ROWS
-# NEVER DELETE ANY ROW
-# ============================================================
-
-import threading
-import psycopg2
-
-
-MOVIES_NAME_BACKUP_STARTED = False
-MOVIES_NAME_BACKUP_LOCK = threading.Lock()
-
-
-# ============================================================
-# MAIN BACKUP FUNCTION
-# ============================================================
-
-def backup_movies_name_to_back_db():
-
-    global MOVIES_NAME_BACKUP_STARTED
-
-    with MOVIES_NAME_BACKUP_LOCK:
-
-        if MOVIES_NAME_BACKUP_STARTED:
-            print("MOVIES_NAME BACKUP ALREADY STARTED.")
-            return
-
-        MOVIES_NAME_BACKUP_STARTED = True
-
-    source_conn = None
-    destination_conn = None
-
-    source_cur = None
-    destination_cur = None
-
-    copied_count = 0
-    inserted_count = 0
-    already_existing_count = 0
-
-    batch_size = 500
-
-    columns = [
-        "id",
-        "group_key",
-        "original_title",
-        "release_year",
-        "lead_actors"
-    ]
-
-    try:
-
-        # ----------------------------------------------------
-        # 1. CONNECT TO ALL CHAT DB
-        # ----------------------------------------------------
-
-        source_conn = get_all_chat_db_conn()
-
-        if source_conn is None:
-            raise RuntimeError(
-                "ALL CHAT DB connection returned None."
-            )
-
-        # Named cursor allows batch reading.
-        source_cur = source_conn.cursor(
-            name="movies_name_backup_source_cursor"
-        )
-
-        source_cur.itersize = batch_size
-
-        source_cur.execute("""
-            SELECT
-                id,
-                group_key,
-                original_title,
-                release_year,
-                lead_actors
-            FROM public.movies_name
-            ORDER BY id
-        """)
-
-        # ----------------------------------------------------
-        # 2. CONNECT TO BACK DB
-        # ----------------------------------------------------
-
-        destination_conn = get_back_db_conn()
-
-        if destination_conn is None:
-            raise RuntimeError(
-                "BACK DB connection returned None."
-            )
-
-        destination_cur = destination_conn.cursor()
-
-        # ----------------------------------------------------
-        # 3. GET SOURCE ROW COUNT
-        # ----------------------------------------------------
-
-        count_cur = source_conn.cursor()
-
-        count_cur.execute("""
-            SELECT COUNT(*)
-            FROM public.movies_name
-        """)
-
-        source_total = count_cur.fetchone()[0]
-
-        count_cur.close()
-
-        # ----------------------------------------------------
-        # 4. READ AND COPY IN BATCHES
-        # ----------------------------------------------------
-
-        insert_query = """
-            INSERT INTO public.movies_name (
-                id,
-                group_key,
-                original_title,
-                release_year,
-                lead_actors
-            )
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT DO NOTHING
-        """
-
-        verify_query = """
-            SELECT
-                id,
-                group_key,
-                original_title,
-                release_year,
-                lead_actors
-            FROM public.movies_name
-            WHERE id = ANY(%s)
-        """
-
-        while True:
-
-            batch = source_cur.fetchmany(batch_size)
-
-            if not batch:
-                break
-
-            # Preserve every original value.
-            destination_cur.executemany(
-                insert_query,
-                batch
-            )
-
-            batch_inserted = destination_cur.rowcount
-
-            if batch_inserted < 0:
-                batch_inserted = 0
-
-            inserted_count += batch_inserted
-
-            # ------------------------------------------------
-            # 5. VERIFY EVERY ROW IN THIS BATCH
-            # ------------------------------------------------
-
-            batch_ids = [
-                row[0]
-                for row in batch
-            ]
-
-            destination_cur.execute(
-                verify_query,
-                (batch_ids,)
-            )
-
-            destination_rows = {
-                row[0]: row
-                for row in destination_cur.fetchall()
-            }
-
-            for original_row in batch:
-
-                original_id = original_row[0]
-
-                saved_row = destination_rows.get(
-                    original_id
-                )
-
-                if saved_row is None:
-
-                    raise RuntimeError(
-                        "BACKUP VERIFICATION FAILED: "
-                        f"Missing ID {original_id}"
-                    )
-
-                # Compare every column exactly.
-                if tuple(saved_row) != tuple(original_row):
-
-                    raise RuntimeError(
-                        "BACKUP DATA MISMATCH: "
-                        f"ID {original_id}. "
-                        "Existing BACK DB row was NOT overwritten."
-                    )
-
-            copied_count += len(batch)
-
-            already_existing_count = (
-                copied_count - inserted_count
-            )
-
-            print(
-                "MOVIES_NAME BACKUP PROGRESS:",
-                copied_count,
-                "/",
-                source_total,
-                "| INSERTED:",
-                inserted_count,
-                "| ALREADY EXISTING:",
-                already_existing_count
-            )
-
-        # ----------------------------------------------------
-        # 6. FINAL ROW COUNT CHECK
-        # ----------------------------------------------------
-
-        destination_cur.execute("""
-            SELECT COUNT(*)
-            FROM public.movies_name
-        """)
-
-        destination_total = destination_cur.fetchone()[0]
-
-        if copied_count != source_total:
-
-            raise RuntimeError(
-                "SOURCE ROW COUNT MISMATCH: "
-                f"Read {copied_count}, expected {source_total}."
-            )
-
-        # All source rows must now be present in BACK DB.
-        # Destination may contain older additional rows.
-        if destination_total < source_total:
-
-            raise RuntimeError(
-                "BACK DB ROW COUNT IS LESS THAN SOURCE."
-            )
-
-        # ----------------------------------------------------
-        # 7. UPDATE SERIAL SEQUENCE SAFELY
-        # ----------------------------------------------------
-
-        destination_cur.execute("""
-            SELECT pg_get_serial_sequence(
-                'public.movies_name',
-                'id'
-            )
-        """)
-
-        sequence_name = destination_cur.fetchone()[0]
-
-        if sequence_name:
-
-            destination_cur.execute("""
-                SELECT MAX(id)
-                FROM public.movies_name
-            """)
-
-            max_id = destination_cur.fetchone()[0]
-
-            if max_id is not None:
-
-                destination_cur.execute(
-                    """
-                    SELECT setval(
-                        %s::regclass,
-                        %s,
-                        TRUE
-                    )
-                    """,
-                    (sequence_name, max_id)
-                )
-
-        # ----------------------------------------------------
-        # 8. COMMIT ONLY AFTER ALL VERIFICATIONS
-        # ----------------------------------------------------
-
-        destination_conn.commit()
-
-        source_conn.rollback()
-
-        print(
-            "========================================"
-        )
-
-        print(
-            "MOVIES_NAME BACKUP SUCCESSFUL"
-        )
-
-        print(
-            "ALL CHAT ROWS:",
-            source_total
-        )
-
-        print(
-            "BACK DB ROWS:",
-            destination_total
-        )
-
-        print(
-            "NEW ROWS INSERTED:",
-            inserted_count
-        )
-
-        print(
-            "ALREADY EXISTING:",
-            already_existing_count
-        )
-
-        print(
-            "VERIFIED ROWS:",
-            copied_count
-        )
-
-        print(
-            "========================================"
-        )
-
-        # ----------------------------------------------------
-        # 9. ADMIN SUCCESS MESSAGE
-        # ----------------------------------------------------
-
-        try:
-
-            bot.send_message(
-                ADMIN_ID,
-                "✅ MOVIES_NAME BACKUP COMPLETED.\n\n"
-                f"ALL CHAT ROWS: {source_total}\n"
-                f"BACK DB ROWS: {destination_total}\n"
-                f"NEW ROWS INSERTED: {inserted_count}\n"
-                f"ALREADY EXISTING: {already_existing_count}\n"
-                f"VERIFIED ROWS: {copied_count}\n\n"
-                "✅ All source rows verified.\n"
-                "✅ Existing BACK DB rows preserved.\n"
-                "✅ No rows deleted or overwritten."
-            )
-
-        except Exception as notify_error:
-
-            print(
-                "MOVIES_NAME ADMIN NOTIFICATION ERROR:",
-                repr(notify_error)
-            )
-
-    except Exception as e:
-
-        if destination_conn:
-            destination_conn.rollback()
-
-        print(
-            "MOVIES_NAME BACKUP ERROR:",
-            repr(e)
-        )
-
-        try:
-
-            bot.send_message(
-                ADMIN_ID,
-                "❌ MOVIES_NAME BACKUP FAILED.\n\n"
-                + repr(e)
-                + "\n\n"
-                "BACKUP TRANSACTION ROLLED BACK.\n"
-                "Existing BACK DB rows were not deleted."
-            )
-
-        except Exception as notify_error:
-
-            print(
-                "MOVIES_NAME ERROR NOTIFICATION FAILED:",
-                repr(notify_error)
-            )
-
-    finally:
-
-        if source_cur:
-            source_cur.close()
-
-        if destination_cur:
-            destination_cur.close()
-
-        if source_conn:
-            source_conn.close()
-
-        if destination_conn:
-            destination_conn.close()
-
-
-# ============================================================
-# START AUTOMATICALLY IN BACKGROUND
-# CALL ONCE WHEN BOT STARTS
-# ============================================================
-
-def start_movies_name_auto_backup():
-
-    backup_thread = threading.Thread(
-        target=backup_movies_name_to_back_db,
-        daemon=True,
-        name="MOVIES_NAME_BACKUP"
-    )
-
-    backup_thread.start()
-
-
-start_movies_name_auto_backup()
-
-# ============================================================
-# END MOVIES_NAME AUTO BACKUP
-# ============================================================
-
 
 
 
@@ -5240,6 +4944,1522 @@ def movies_name_channel_handler(m):
 
 
 
+# ============================================================
+# ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
+# ============================================================
+# PURPOSE
+#   * Back up every non-system table in ALL CHAT DB.
+#   * EXCLUDE movies_name (it lives permanently in BACK DB).
+#   * Copy every row and every column; never delete BACK DB rows.
+#   * Detect inserts and updates using row fingerprints.
+#   * Keep stable UUID/TEXT/natural keys unchanged.
+#   * Move SERIAL/BIGSERIAL archive IDs into a separate range:
+#       first archive ID = source ID + 10000 (minimum 10001)
+#       later source generations continue above the existing archive max.
+#   * Keep a source->archive identity map so incremental updates target
+#     the exact archived row, even after ALL CHAT DB is replaced/reset.
+#   * Preserve source IDs in the map; application recovery uses stable
+#     business identities (task UUID, order UUID/TEXT ID, Telegram IDs),
+#     never the shifted archive-only serial IDs.
+#   * Do not create/delete/poll tasks. This file is backup-only.
+#   * Telegram group receives only final success, no-change, or failure reports.
+#
+# INTEGRATION
+#   Paste this complete system into ChatBotnew.py at module level, after bot
+#   and both database URL variables are defined, and before bot.polling().
+#   Do not import it as a separate module: the automatic bootstrap reads the
+#   main file's globals. Set BACKUP_REPORT_GROUP_ID in the main settings.
+#
+# REQUIREMENTS
+#   psycopg2, ALL_CHAT_DATABASE_URL, BACK_DB_URL
+# ============================================================
+
+import os
+import json
+import time
+import uuid
+import hashlib
+import logging
+import threading
+from datetime import datetime, timezone
+from decimal import Decimal
+from urllib.parse import urlsplit, urlunsplit, unquote, quote
+
+import psycopg2
+from psycopg2 import sql
+from psycopg2.extras import RealDictCursor, Json
+
+
+# ============================================================
+# USER SETTINGS — CHANGE ONLY THESE VALUES
+# ============================================================
+
+# Read the values already defined at the TOP of ChatBotnew.py.
+# This system is intended to be pasted into that SAME file at module level.
+# Change BACKUP_HOUR / BACKUP_MINS / BACKUP_REPORT_GROUP_ID only once,
+# in the main settings section near the top of ChatBotnew.py.
+BACKUP_HOUR = globals().get("BACKUP_HOUR", 5)
+BACKUP_MINS = globals().get("BACKUP_MINS", 0)
+BACKUP_REPORT_GROUP_ID = globals().get("BACKUP_REPORT_GROUP_ID", 0)
+
+# Archive serial IDs are kept away from the fresh All Chat ID range.
+BACKUP_ID_OFFSET = 10000
+
+# Batch size controls memory use; every row is still checked.
+BACKUP_BATCH_SIZE = 500
+BACKUP_CONNECT_TIMEOUT = 20
+BACKUP_RETRY_SECONDS = 60
+
+# These names are internal bookkeeping, not application data tables.
+BACKUP_INTERNAL_TABLES = {
+    "_backup_instance_meta",
+    "_backup_row_map",
+    "_backup_run_log",
+}
+
+
+_BACKUP_THREAD = None
+_BACKUP_THREAD_LOCK = threading.Lock()
+_BACKUP_RUN_LOCK = threading.Lock()
+_BACKUP_STOP_EVENT = threading.Event()
+_BACKUP_SOURCE_URL_OVERRIDE = None
+_BACKUP_DESTINATION_URL_OVERRIDE = None
+_BACKUP_LAST_GROUP_SEND_ERROR = None
+_BACKUP_LAST_GROUP_SEND_OK = None
+_BACKUP_SCHEDULER_STARTED_AT = None
+
+
+def _backup_admin_targets():
+    """Find the bot owner's private Telegram ID from common main-file names."""
+    candidates = []
+    for name in ("BACKUP_ADMIN_ID", "ADMIN_ID", "OWNER_ID", "CREATOR_ID", "ADMIN_IDS"):
+        value = globals().get(name)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple, set)):
+            candidates.extend(value)
+        elif isinstance(value, dict):
+            candidates.extend(value.keys())
+        else:
+            candidates.append(value)
+    result = []
+    for value in candidates:
+        try:
+            target = int(value)
+            if target > 0 and target not in result:
+                result.append(target)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _backup_platform_details():
+    """Return safe runtime details; never include database URLs or secrets."""
+    import socket
+    return {
+        "host": socket.gethostname(),
+        "render": "yes" if os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID") else "not detected",
+        "service": os.getenv("RENDER_SERVICE_NAME") or os.getenv("RENDER_SERVICE_ID") or "unknown",
+        "python": __import__("sys").version.split()[0],
+        "timezone": datetime.now().astimezone().tzname() or "unknown",
+    }
+
+
+def _backup_admin_notify(bot_instance, message):
+    """Send diagnostics to the configured private admin ID(s)."""
+    targets = _backup_admin_targets()
+    if not targets:
+        logging.error("BACKUP ADMIN REPORT NOT SENT: no positive ADMIN_ID/OWNER_ID found in main file")
+        return {"ok": False, "error": "No admin ID found. Define ADMIN_ID or BACKUP_ADMIN_ID."}
+    errors = []
+    sent = []
+    for target in targets:
+        try:
+            bot_instance.send_message(target, str(message)[:3900])
+            sent.append(target)
+        except Exception as exc:
+            errors.append(f"{target}: {type(exc).__name__}: {exc}")
+            logging.exception("BACKUP ADMIN TELEGRAM REPORT FAILED for %s", target)
+    return {"ok": bool(sent), "sent_to": sent, "error": "; ".join(errors) if errors else None}
+
+
+def _backup_group_send_test(bot_instance, message):
+    """Attempt a real group message and retain the exact Telegram failure."""
+    global _BACKUP_LAST_GROUP_SEND_ERROR, _BACKUP_LAST_GROUP_SEND_OK
+    try:
+        _backup_send(bot_instance, message)
+        _BACKUP_LAST_GROUP_SEND_OK = True
+        _BACKUP_LAST_GROUP_SEND_ERROR = None
+        return {"ok": True, "error": None}
+    except Exception as exc:
+        _BACKUP_LAST_GROUP_SEND_OK = False
+        _BACKUP_LAST_GROUP_SEND_ERROR = f"{type(exc).__name__}: {exc}"
+        logging.exception("BACKUP GROUP MESSAGE FAILED")
+        return {"ok": False, "error": _BACKUP_LAST_GROUP_SEND_ERROR}
+
+
+def _backup_send_group_report_chunks(bot_instance, lines, max_chars=3400):
+    """Send a long per-table report as several Telegram messages."""
+    chunks = []
+    current = ""
+    for line in lines:
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > max_chars and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    results = []
+    for index, chunk in enumerate(chunks, 1):
+        header = f"\n[Part {index}/{len(chunks)}]" if len(chunks) > 1 else ""
+        results.append(_backup_group_send_test(bot_instance, chunk + header))
+    return {"ok": bool(results) and all(x.get("ok") for x in results),
+            "error": "; ".join(x.get("error") for x in results if x.get("error")) or None,
+            "parts": len(chunks)}
+
+
+def _backup_destination_table_count(destination_conn, schema_name, table_name):
+    cur = destination_conn.cursor()
+    try:
+        cur.execute(sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name)))
+        return int(cur.fetchone()[0])
+    finally:
+        cur.close()
+
+
+class BackupSourceError(RuntimeError):
+    pass
+
+
+class BackupDestinationError(RuntimeError):
+    pass
+
+
+class BackupSchemaError(RuntimeError):
+    pass
+
+
+class BackupCopyError(RuntimeError):
+    pass
+
+
+def _backup_clean_url(raw_url, label):
+    if not raw_url:
+        raise RuntimeError(f"{label} is empty")
+    parts = urlsplit(str(raw_url).strip())
+    if not parts.scheme or not parts.netloc:
+        raise RuntimeError(f"{label} is not a valid PostgreSQL URL")
+    path = unquote(parts.path or "")
+    path = (path.replace("\\n", "").replace("\\r", "")
+                .replace("\n", "").replace("\r", "").strip())
+    if not path or path == "/":
+        raise RuntimeError(f"{label} has no database name")
+    return urlunsplit((parts.scheme, parts.netloc, quote(path, safe="/"),
+                       parts.query, parts.fragment))
+
+
+def _backup_connect_source():
+    try:
+        conn = psycopg2.connect(
+            _backup_clean_url(_BACKUP_SOURCE_URL_OVERRIDE or os.getenv("ALL_CHAT_DATABASE_URL"), "ALL_CHAT_DATABASE_URL"),
+            connect_timeout=BACKUP_CONNECT_TIMEOUT,
+            sslmode="require",
+        )
+        conn.set_session(isolation_level="REPEATABLE READ", readonly=False, autocommit=False)
+        return conn
+    except Exception as exc:
+        raise BackupSourceError(f"ALL CHAT DB connection failed: {exc!r}") from exc
+
+
+def _backup_connect_destination():
+    try:
+        conn = psycopg2.connect(
+            _backup_clean_url(_BACKUP_DESTINATION_URL_OVERRIDE or os.getenv("BACK_DB_URL"), "BACK_DB_URL"),
+            connect_timeout=BACKUP_CONNECT_TIMEOUT,
+            sslmode="require",
+        )
+        conn.autocommit = False
+        return conn
+    except Exception as exc:
+        raise BackupDestinationError(f"BACK DB connection failed: {exc!r}") from exc
+
+
+def _backup_send(bot_instance, message):
+    group_id = int(BACKUP_REPORT_GROUP_ID or 0)
+    if not group_id:
+        raise RuntimeError("Set BACKUP_REPORT_GROUP_ID before enabling backup")
+    if bot_instance is None:
+        raise RuntimeError("Telegram bot instance was not supplied to start_backup_scheduler(bot)")
+    # Telegram message limit is 4096. Keep margin for HTML-free plain text.
+    message = str(message or "")
+    while message:
+        part = message[:3900]
+        if len(message) > 3900:
+            split_at = part.rfind("\n")
+            if split_at > 1000:
+                part = part[:split_at]
+        bot_instance.send_message(group_id, part)
+        message = message[len(part):].lstrip("\n")
+
+
+def _backup_notify(bot_instance, message):
+    """Group reporting must never prevent the database backup itself."""
+    result = _backup_group_send_test(bot_instance, message)
+    if not result["ok"]:
+        logging.error("BACKUP TELEGRAM GROUP REPORT FAILED: %s", result["error"])
+    return bool(result["ok"])
+
+
+
+def _backup_order_tables_by_foreign_keys(source_conn, tables):
+    """Topologically order parent tables before child tables for FK-safe inserts."""
+    nodes = {(x["schema_name"], x["table_name"]): x for x in tables}
+    deps = {key: set() for key in nodes}
+    cur = source_conn.cursor()
+    try:
+        cur.execute("""
+            SELECT pn.nspname AS parent_schema, pc.relname AS parent_table,
+                   cn.nspname AS child_schema, cc.relname AS child_table
+            FROM pg_constraint fk
+            JOIN pg_class cc ON cc.oid=fk.conrelid
+            JOIN pg_namespace cn ON cn.oid=cc.relnamespace
+            JOIN pg_class pc ON pc.oid=fk.confrelid
+            JOIN pg_namespace pn ON pn.oid=pc.relnamespace
+            WHERE fk.contype='f'
+        """)
+        for parent_schema, parent_table, child_schema, child_table in cur.fetchall():
+            parent = (parent_schema, parent_table)
+            child = (child_schema, child_table)
+            if parent in nodes and child in nodes and parent != child:
+                deps[child].add(parent)
+    finally:
+        cur.close()
+    ordered = []
+    remaining = set(nodes)
+    while remaining:
+        ready = sorted((key for key in remaining if not (deps[key] & remaining)))
+        if not ready:
+            # Cyclic FK group: keep deterministic order; rows are still
+            # protected by transactional failure rather than silently skipped.
+            ordered.extend(nodes[key] for key in sorted(remaining))
+            break
+        for key in ready:
+            ordered.append(nodes[key])
+            remaining.remove(key)
+    return ordered
+
+
+def _backup_source_generation(source_conn):
+    """Persist one UUID per physical All Chat database generation."""
+    cur = source_conn.cursor()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS public._backup_instance_meta (
+                singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                generation_id UUID NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
+            INSERT INTO public._backup_instance_meta(singleton, generation_id)
+            VALUES (TRUE, %s)
+            ON CONFLICT (singleton) DO NOTHING
+        """, (str(uuid.uuid4()),))
+        cur.execute("SELECT generation_id FROM public._backup_instance_meta WHERE singleton=TRUE")
+        row = cur.fetchone()
+        if not row:
+            raise BackupSourceError("Could not establish All Chat database generation ID")
+        source_conn.commit()
+        return str(row[0])
+    except Exception:
+        source_conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def _backup_ensure_metadata(destination_conn):
+    cur = destination_conn.cursor()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS public._backup_row_map (
+                source_generation TEXT NOT NULL,
+                schema_name TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                backup_key JSONB NOT NULL,
+                source_hash TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(source_generation, schema_name, table_name, source_key)
+            )
+        """)
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_backup_row_map_table
+            ON public._backup_row_map(schema_name, table_name)
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS public._backup_run_log (
+                run_id UUID PRIMARY KEY,
+                source_generation TEXT NOT NULL,
+                started_at TIMESTAMPTZ NOT NULL,
+                completed_at TIMESTAMPTZ,
+                tables_checked INTEGER NOT NULL DEFAULT 0,
+                rows_seen BIGINT NOT NULL DEFAULT 0,
+                rows_inserted BIGINT NOT NULL DEFAULT 0,
+                rows_updated BIGINT NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                details JSONB NOT NULL DEFAULT '{}'::jsonb
+            )
+        """)
+        # Session-level lock remains held across per-table commits.
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (7348291056712347,))
+        locked = bool(cur.fetchone()[0])
+        if not locked:
+            raise RuntimeError("Another backup process already holds the BACK DB lock")
+        destination_conn.commit()
+        return True
+    except Exception:
+        destination_conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+def _backup_list_tables(source_conn):
+    cur = source_conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute("""
+            SELECT n.nspname AS schema_name, c.relname AS table_name
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE c.relkind IN ('r','p')
+              AND n.nspname NOT IN ('pg_catalog','information_schema')
+              AND n.nspname NOT LIKE 'pg_toast%%'
+              AND n.nspname NOT LIKE 'pg_temp_%%'
+              AND NOT (n.nspname='public' AND c.relname = ANY(%s))
+              AND c.relname <> 'movies_name'
+            ORDER BY n.nspname,c.relname
+        """, (list(BACKUP_INTERNAL_TABLES),))
+        return cur.fetchall()
+    finally:
+        cur.close()
+
+
+def _backup_table_columns(conn, schema_name, table_name):
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute("""
+            SELECT column_name, data_type, udt_name, is_nullable,
+                   column_default, is_identity, identity_generation,
+                   ordinal_position
+            FROM information_schema.columns
+            WHERE table_schema=%s AND table_name=%s
+            ORDER BY ordinal_position
+        """, (schema_name, table_name))
+        return cur.fetchall()
+    finally:
+        cur.close()
+
+
+def _backup_table_pk(conn, schema_name, table_name):
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT a.attname
+            FROM pg_index i
+            JOIN pg_class c ON c.oid=i.indrelid
+            JOIN pg_namespace n ON n.oid=c.relnamespace
+            JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+            JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum
+            WHERE i.indisprimary AND n.nspname=%s AND c.relname=%s
+            ORDER BY k.ord
+        """, (schema_name, table_name))
+        return [r[0] for r in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def _backup_is_auto_column(column_meta):
+    return bool(column_meta.get("is_identity") == "YES" or
+                (column_meta.get("column_default") and
+                 "nextval(" in str(column_meta.get("column_default")).lower()))
+
+
+def _backup_destination_key_is_unique(destination_conn, schema_name, table_name, key_columns):
+    """Verify that a destination key can safely identify one row without a PK constraint."""
+    if not key_columns:
+        return False
+    cur = destination_conn.cursor()
+    try:
+        null_test = sql.SQL(" OR ").join(
+            sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in key_columns
+        )
+        cur.execute(sql.SQL("SELECT 1 FROM {}.{} WHERE {} LIMIT 1").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), null_test))
+        if cur.fetchone():
+            return False
+        group_cols = sql.SQL(",").join(sql.Identifier(col) for col in key_columns)
+        cur.execute(sql.SQL("SELECT 1 FROM {}.{} GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), group_cols))
+        return cur.fetchone() is None
+    finally:
+        cur.close()
+
+
+def _backup_schema_check(source_conn, destination_conn, schema_name, table_name):
+    src = _backup_table_columns(source_conn, schema_name, table_name)
+    dst = _backup_table_columns(destination_conn, schema_name, table_name)
+    if not dst:
+        raise BackupSchemaError(f"BACK DB table missing: {schema_name}.{table_name}")
+    src_names = [x["column_name"] for x in src]
+    dst_names = [x["column_name"] for x in dst]
+    missing = [x for x in src_names if x not in dst_names]
+    extra = [x for x in dst_names if x not in src_names]
+    type_mismatch = []
+    dst_by_name = {x["column_name"]: x for x in dst}
+    for col in src:
+        other = dst_by_name.get(col["column_name"])
+        if other and (col.get("udt_name") != other.get("udt_name") or
+                      col.get("data_type") != other.get("data_type")):
+            type_mismatch.append((col["column_name"], col.get("data_type"),
+                                  other.get("data_type")))
+    src_pk = _backup_table_pk(source_conn, schema_name, table_name)
+    dst_pk = _backup_table_pk(destination_conn, schema_name, table_name)
+    pk_mismatch = (src_pk != dst_pk)
+    ledger_pk_compatible = (
+        table_name == "bot_order_payment_messages"
+        and set(src_names) >= {"order_id", "user_id", "message_id"}
+        and (not src_pk or not dst_pk)
+    )
+    # Some legacy BACK DB tables were created without carrying over the
+    # source PRIMARY KEY. For tables with a configured stable natural key,
+    # allow this specific case: rows are matched/updated by that natural key,
+    # while SERIAL IDs are still archived in the +10000 range via row map.
+    natural_key_columns = {
+        "box_office_movies": ["movie_name_year"],
+        "models": ["model_name"],
+        "apis": ["api_key"],
+        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+    }
+    safe_natural_key_fallback = (
+        bool(src_pk) and not dst_pk
+        and table_name in natural_key_columns
+        and all(col in src_names and col in dst_names
+                for col in natural_key_columns[table_name])
+    )
+    # Older BACK DB tables may have the same PK column(s) and data types but
+    # lack the PRIMARY KEY constraint. Permit this only after proving the
+    # existing destination values are non-NULL and unique. Row identity remains
+    # the source PK and SERIAL archive IDs still use the +10000 mapping.
+    safe_missing_pk_fallback = (
+        bool(src_pk) and not dst_pk
+        and all(col in src_names and col in dst_names for col in src_pk)
+        and _backup_destination_key_is_unique(destination_conn, schema_name,
+                                              table_name, src_pk)
+    )
+    if missing or extra or type_mismatch or (pk_mismatch and not (
+            ledger_pk_compatible or safe_natural_key_fallback or safe_missing_pk_fallback)):
+        raise BackupSchemaError(
+            f"Schema mismatch {schema_name}.{table_name}; missing={missing}; "
+            f"extra={extra}; type_mismatch={type_mismatch}; "
+            f"source_pk={src_pk}; back_pk={dst_pk}"
+        )
+    # Match source nullability when source permits NULL. This is a safe
+    # relaxation and prevents a BACK DB NOT NULL constraint from rejecting
+    # legitimate rows (e.g. manually uploaded bot_order_items with NULL item_id).
+    dst_by_name = {x["column_name"]: x for x in dst}
+    relax = [x["column_name"] for x in src
+             if x.get("is_nullable") == "YES"
+             and dst_by_name.get(x["column_name"], {}).get("is_nullable") == "NO"]
+    if relax:
+        cur = destination_conn.cursor()
+        try:
+            for col_name in relax:
+                cur.execute(sql.SQL("ALTER TABLE {}.{} ALTER COLUMN {} DROP NOT NULL").format(
+                    sql.Identifier(schema_name), sql.Identifier(table_name), sql.Identifier(col_name)))
+            destination_conn.commit()
+        except Exception:
+            destination_conn.rollback()
+            raise
+        finally:
+            cur.close()
+    return src, dst
+
+
+def _backup_jsonable(value):
+    if isinstance(value, dict):
+        return {str(k): _backup_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_backup_jsonable(v) for v in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (datetime,)):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, bytes):
+        return value.hex()
+    return value
+
+
+def _backup_row_hash(row, columns):
+    payload = {c: _backup_jsonable(row.get(c)) for c in columns}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _backup_logical_key_columns(table_name, columns, pk_columns):
+    # bot_order_items MUST use its real primary key (normally id).
+    # PostgreSQL UNIQUE(order_id, item_id) permits multiple NULL item_id rows,
+    # so (order_id, item_id) is NOT a safe row identity for manual uploads.
+    # Using the source PK plus source-generation mapping preserves every file
+    # row and prevents different NULL-item rows from overwriting one another.
+    if table_name == "bot_order_items":
+        if not pk_columns:
+            raise BackupSchemaError(
+                "bot_order_items has no primary key; refusing backup because "
+                "multiple rows may share order_id and NULL item_id. Add/use a "
+                "real unique row ID before backing up this table."
+            )
+        return list(pk_columns)
+
+    # These keys are used only where the application schema defines them as
+    # stable business identities across All Chat database generations.
+    natural = {
+        "box_office_movies": ["movie_name_year"],
+        "models": ["model_name"],
+        "apis": ["api_key"],
+        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+    }
+    wanted = natural.get(table_name)
+    if wanted and all(x in columns for x in wanted):
+        return list(wanted)
+    if pk_columns:
+        return list(pk_columns)
+    # Last-resort identity for a table without a declared unique key.
+    # _backup_process_table detects duplicate identical keys and fails safely
+    # instead of silently collapsing multiple physical rows into one.
+    return list(columns)
+
+
+def _backup_key_text(values):
+    return json.dumps(_backup_jsonable(values), sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _backup_load_map(destination_conn, generation, schema_name, table_name):
+    cur = destination_conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute("""
+            SELECT source_key,backup_key,source_hash
+            FROM public._backup_row_map
+            WHERE source_generation=%s AND schema_name=%s AND table_name=%s
+        """, (generation, schema_name, table_name))
+        return {r["source_key"]: r for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _backup_max_pk(destination_conn, schema_name, table_name, pk_column):
+    cur = destination_conn.cursor()
+    try:
+        q = sql.SQL("SELECT COALESCE(MAX({}),0) FROM {}.{}").format(
+            sql.Identifier(pk_column), sql.Identifier(schema_name), sql.Identifier(table_name))
+        cur.execute(q)
+        return int(cur.fetchone()[0] or 0)
+    finally:
+        cur.close()
+
+
+def _backup_pg_value(value, column_meta=None):
+    """Adapt JSON/JSONB values without flattening or losing nested content.
+
+    psycopg2 cannot adapt a raw Python dict.  JSON/JSONB columns must be sent
+    through psycopg2.extras.Json.  Lists/tuples are wrapped only when the
+    source column is JSON/JSONB, so native PostgreSQL array columns keep their
+    normal psycopg2 adaptation behavior.
+    """
+    meta = column_meta or {}
+    data_type = str(meta.get("data_type") or "").lower()
+    udt_name = str(meta.get("udt_name") or "").lower()
+    is_json_column = data_type in ("json", "jsonb") or udt_name in ("json", "jsonb")
+
+    if is_json_column or isinstance(value, dict):
+        if value is None:
+            return None
+        return Json(
+            value,
+            dumps=lambda obj: json.dumps(
+                obj, ensure_ascii=False, separators=(",", ":"), default=str
+            ),
+        )
+    return value
+
+
+def _backup_upsert_row(destination_conn, schema_name, table_name,
+                       columns, pk_columns, row_data, backup_key_values,
+                       column_meta=None):
+    values = dict(row_data)
+    meta_by_name = {item.get("column_name"): item for item in (column_meta or [])}
+    adapted_values = {name: _backup_pg_value(values.get(name), meta_by_name.get(name))
+                      for name in columns}
+    if pk_columns:
+        values.update(backup_key_values)
+        names = list(columns)
+        placeholders = sql.SQL(",").join(sql.Placeholder() for _ in names)
+        identifiers = sql.SQL(",").join(sql.Identifier(n) for n in names)
+        pk_sql = sql.SQL(",").join(sql.Identifier(n) for n in pk_columns)
+        update_cols = [n for n in names if n not in pk_columns]
+        if update_cols:
+            update_sql = sql.SQL(",").join(
+                sql.SQL("{}=EXCLUDED.{}").format(sql.Identifier(n), sql.Identifier(n))
+                for n in update_cols)
+            conflict_sql = sql.SQL("ON CONFLICT ({}) DO UPDATE SET {}").format(pk_sql, update_sql)
+        else:
+            conflict_sql = sql.SQL("ON CONFLICT ({}) DO NOTHING").format(pk_sql)
+        query = sql.SQL("INSERT INTO {}.{} ({}) VALUES ({}) {}").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), identifiers,
+            placeholders, conflict_sql)
+        cur = destination_conn.cursor()
+        try:
+            cur.execute(query, [adapted_values.get(n) for n in names])
+            return cur.rowcount
+        finally:
+            cur.close()
+
+    # No declared destination primary key: use the configured stable natural
+    # identity, not the archive SERIAL id stored alongside it in the map.
+    natural_keys = {
+        "box_office_movies": ["movie_name_year"],
+        "models": ["model_name"],
+        "apis": ["api_key"],
+        "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+    }
+    configured = natural_keys.get(table_name, [])
+    key_cols = (configured if configured and all(k in backup_key_values for k in configured)
+                else list(backup_key_values.keys()))
+    where_sql = sql.SQL(" AND ").join(
+        sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(n)) for n in key_cols)
+    cur = destination_conn.cursor()
+    try:
+        cur.execute(sql.SQL("SELECT 1 FROM {}.{} WHERE {} LIMIT 1").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name), where_sql),
+            [backup_key_values[n] for n in key_cols])
+        exists = cur.fetchone() is not None
+        if exists:
+            update_cols = [n for n in columns if n not in key_cols]
+            if update_cols:
+                set_sql = sql.SQL(",").join(
+                    sql.SQL("{}=%s").format(sql.Identifier(n)) for n in update_cols)
+                cur.execute(sql.SQL("UPDATE {}.{} SET {} WHERE {}").format(
+                    sql.Identifier(schema_name), sql.Identifier(table_name), set_sql, where_sql),
+                    [adapted_values.get(n) for n in update_cols] +
+                    [_backup_pg_value(backup_key_values[n], meta_by_name.get(n)) for n in key_cols])
+            return 2
+        names = list(columns)
+        cur.execute(sql.SQL("INSERT INTO {}.{} ({}) VALUES ({})").format(
+            sql.Identifier(schema_name), sql.Identifier(table_name),
+            sql.SQL(",").join(sql.Identifier(n) for n in names),
+            sql.SQL(",").join(sql.Placeholder() for _ in names)),
+            [adapted_values.get(n) for n in names])
+        return 1
+    finally:
+        cur.close()
+
+
+def _backup_write_map(destination_conn, generation, schema_name, table_name,
+                      source_key, backup_key, row_hash):
+    cur = destination_conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO public._backup_row_map
+                (source_generation,schema_name,table_name,source_key,backup_key,source_hash,updated_at)
+            VALUES (%s,%s,%s,%s,%s::jsonb,%s,NOW())
+            ON CONFLICT(source_generation,schema_name,table_name,source_key)
+            DO UPDATE SET backup_key=EXCLUDED.backup_key,
+                          source_hash=EXCLUDED.source_hash,
+                          updated_at=NOW()
+        """, (generation, schema_name, table_name, source_key,
+              json.dumps(backup_key, default=str), row_hash))
+    finally:
+        cur.close()
+
+
+def _backup_process_table(source_conn, destination_conn, generation,
+                          schema_name, table_name, source_meta, destination_meta):
+    columns = [x["column_name"] for x in source_meta]
+    source_pk = _backup_table_pk(source_conn, schema_name, table_name)
+    destination_pk = _backup_table_pk(destination_conn, schema_name, table_name)
+    pk = list(source_pk)
+    key_cols = _backup_logical_key_columns(table_name, columns, source_pk)
+    write_pk = list(source_pk)
+    if destination_pk != source_pk:
+        natural_key_tables = {
+            "box_office_movies": ["movie_name_year"],
+            "models": ["model_name"],
+            "apis": ["api_key"],
+            "bot_order_payment_messages": ["order_id", "user_id", "message_id"],
+        }
+        can_use_natural_key = (
+            bool(source_pk) and not destination_pk
+            and table_name in natural_key_tables
+            and all(col in columns for col in natural_key_tables[table_name])
+        )
+        ledger_compatible = (
+            table_name == "bot_order_payment_messages"
+            and set(columns) >= {"order_id", "user_id", "message_id"}
+            and (not destination_pk or not source_pk)
+        )
+        safe_missing_pk_fallback = (
+            bool(source_pk) and not destination_pk
+            and all(col in columns for col in source_pk)
+            and _backup_destination_key_is_unique(destination_conn, schema_name,
+                                                  table_name, source_pk)
+        )
+        if can_use_natural_key or ledger_compatible or safe_missing_pk_fallback:
+            # Keep source_pk for +10000 ID generation and identity mapping,
+            # but do not use ON CONFLICT(source PK) when BACK DB has no PK.
+            write_pk = []
+            if ledger_compatible:
+                pk = []
+                key_cols = _backup_logical_key_columns(table_name, columns, pk)
+        else:
+            raise BackupSchemaError(
+                f"Primary-key mismatch {schema_name}.{table_name}: "
+                f"source={source_pk}, back={destination_pk}; "
+                "destination key is absent, nullable, or duplicated")
+
+    auto_pk = None
+    if len(source_pk) == 1:
+        pk_meta = next((x for x in source_meta if x["column_name"] == source_pk[0]), None)
+        if pk_meta and _backup_is_auto_column(pk_meta) and pk_meta.get("data_type") in (
+            "smallint", "integer", "bigint"):
+            auto_pk = pk[0]
+
+    # Stable business keys can be reconciled across All Chat database rotations.
+    # Pure serial-PK tables need the source generation in their map key because
+    # a replacement All Chat DB can reuse the same small serial numbers.
+    map_generation = generation if (auto_pk is None and key_cols == pk) else (
+        generation if (auto_pk is not None and key_cols == pk) else "stable")
+    mapped = _backup_load_map(destination_conn, map_generation, schema_name, table_name)
+    next_backup_id = None
+    if auto_pk:
+        next_backup_id = _backup_max_pk(destination_conn, schema_name, table_name, auto_pk) + 1
+
+    src_cur = source_conn.cursor(name="backup_src_" + uuid.uuid4().hex[:12],
+                                 cursor_factory=RealDictCursor)
+    src_cur.itersize = BACKUP_BATCH_SIZE
+    select_query = sql.SQL("SELECT * FROM {}.{}").format(
+        sql.Identifier(schema_name), sql.Identifier(table_name))
+    # ORDER BY only stable scalar identity columns. A key made from every
+    # column in a legacy no-PK table may include non-orderable JSON types.
+    if pk or key_cols != columns:
+        select_query += sql.SQL(" ORDER BY {} ").format(
+            sql.SQL(",").join(sql.Identifier(k) for k in key_cols))
+    src_cur.execute(select_query)
+
+    seen = 0
+    inserted = 0
+    updated = 0
+    unchanged = 0
+    # A table without a primary/natural key can fall back to all columns.
+    # Identical physical rows then have the same fingerprint; detect this and
+    # stop rather than silently overwriting/collapsing one of those rows.
+    seen_fallback_keys = set() if (not pk and key_cols == columns) else None
+    try:
+        while True:
+            batch = src_cur.fetchmany(BACKUP_BATCH_SIZE)
+            if not batch:
+                break
+            for source_row_obj in batch:
+                source_row = dict(source_row_obj)
+                seen += 1
+                source_identity = {k: source_row.get(k) for k in key_cols}
+                source_key = _backup_key_text(source_identity)
+                if seen_fallback_keys is not None:
+                    if source_key in seen_fallback_keys:
+                        raise BackupSchemaError(
+                            f"Duplicate indistinguishable rows found in "
+                            f"{schema_name}.{table_name}; this table has no "
+                            "primary/natural unique key. Backup stopped to "
+                            "prevent silent row loss."
+                        )
+                    seen_fallback_keys.add(source_key)
+                row_hash = _backup_row_hash(source_row, columns)
+                previous = mapped.get(source_key)
+
+                if previous and previous.get("source_hash") == row_hash:
+                    unchanged += 1
+                    continue
+
+                if previous:
+                    backup_key = previous.get("backup_key") or source_identity
+                    if isinstance(backup_key, str):
+                        backup_key = json.loads(backup_key)
+                else:
+                    backup_key = dict(source_identity)
+                    if auto_pk:
+                        source_id = int(source_row[auto_pk])
+                        # First source generation uses source_id + 10000.
+                        # A later generation always continues above the current
+                        # archive maximum, preventing collision with old archive rows.
+                        candidate = source_id + BACKUP_ID_OFFSET
+                        archive_id = max(candidate, int(next_backup_id))
+                        backup_key[auto_pk] = archive_id
+                        next_backup_id = archive_id + 1
+
+                backup_row = dict(source_row)
+                if auto_pk:
+                    backup_row[auto_pk] = backup_key[auto_pk]
+
+                # If a configured stable natural key already exists in Back DB,
+                # reuse its archive serial ID. bot_order_items is deliberately
+                # excluded here and uses its source primary key instead.
+                if auto_pk and key_cols != pk:
+                    check_cur = destination_conn.cursor(cursor_factory=RealDictCursor)
+                    try:
+                        check_where = sql.SQL(" AND ").join(
+                            sql.SQL("{} IS NOT DISTINCT FROM %s").format(sql.Identifier(k))
+                            for k in key_cols)
+                        if table_name == "box_office_movies" and key_cols == ["movie_name_year"]:
+                            check_cur.execute(sql.SQL("SELECT {} FROM {}.{} WHERE LOWER(TRIM(movie_name_year))=LOWER(TRIM(%s)) LIMIT 1").format(
+                                sql.Identifier(auto_pk), sql.Identifier(schema_name),
+                                sql.Identifier(table_name)), (source_row.get("movie_name_year"),))
+                        else:
+                            check_cur.execute(sql.SQL("SELECT {} FROM {}.{} WHERE {} LIMIT 1").format(
+                                sql.Identifier(auto_pk), sql.Identifier(schema_name),
+                                sql.Identifier(table_name), check_where),
+                                [source_row.get(k) for k in key_cols])
+                        existing_natural = check_cur.fetchone()
+                        if existing_natural:
+                            backup_key[auto_pk] = int(existing_natural[auto_pk])
+                            backup_row[auto_pk] = backup_key[auto_pk]
+                    finally:
+                        check_cur.close()
+
+                affected = _backup_upsert_row(
+                    destination_conn, schema_name, table_name,
+                    columns, write_pk, backup_row, backup_key,
+                    column_meta=source_meta)
+                if affected == 1:
+                    inserted += 1
+                elif affected == 2:
+                    updated += 1
+                else:
+                    updated += 1
+
+                _backup_write_map(destination_conn, map_generation, schema_name,
+                                  table_name, source_key, backup_key, row_hash)
+
+            # Commit row data and its identity map together, table by table.
+            destination_conn.commit()
+            mapped = _backup_load_map(destination_conn, map_generation, schema_name, table_name)
+    except Exception:
+        destination_conn.rollback()
+        raise
+    finally:
+        src_cur.close()
+
+    # Keep the destination serial/identity sequence above every archived ID.
+    if auto_pk:
+        cur = destination_conn.cursor()
+        try:
+            cur.execute("SELECT pg_get_serial_sequence(%s,%s)",
+                        (f'"{schema_name}"."{table_name}"', auto_pk))
+            sequence_name = cur.fetchone()[0]
+            if sequence_name:
+                max_id = _backup_max_pk(destination_conn, schema_name, table_name, auto_pk)
+                cur.execute("SELECT setval(%s, %s, %s)",
+                            (sequence_name, max(max_id, 1), bool(max_id)))
+                destination_conn.commit()
+        finally:
+            cur.close()
+
+    return {"rows_seen": seen, "inserted": inserted,
+            "updated": updated, "unchanged": unchanged}
+
+
+
+
+
+def _backup_validate_fk_targets(source_conn):
+    """Fail safely if a shifted SERIAL PK is referenced by another table.
+
+    The supplied Algaita schema references stable keys (UUID task_id, TEXT
+    worker_id/order_id, and Telegram user_id). Its SERIAL ids are surrogate
+    row IDs with no inbound FK. If a future table adds an FK to one of those
+    serial IDs, stop rather than silently writing a broken relationship.
+    """
+    cur = source_conn.cursor()
+    try:
+        cur.execute("""
+            SELECT cn.nspname AS child_schema, cc.relname AS child_table,
+                   ca.attname AS child_column, pn.nspname AS parent_schema,
+                   pc.relname AS parent_table, pa.attname AS parent_column,
+                   pa.attidentity, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr
+            FROM pg_constraint fk
+            JOIN pg_class cc ON cc.oid=fk.conrelid
+            JOIN pg_namespace cn ON cn.oid=cc.relnamespace
+            JOIN pg_class pc ON pc.oid=fk.confrelid
+            JOIN pg_namespace pn ON pn.oid=pc.relnamespace
+            JOIN unnest(fk.conkey, fk.confkey) WITH ORDINALITY AS k(child_attnum,parent_attnum,ord) ON TRUE
+            JOIN pg_attribute ca ON ca.attrelid=cc.oid AND ca.attnum=k.child_attnum
+            JOIN pg_attribute pa ON pa.attrelid=pc.oid AND pa.attnum=k.parent_attnum
+            LEFT JOIN pg_attrdef ad ON ad.adrelid=pc.oid AND ad.adnum=pa.attnum
+            WHERE fk.contype='f'
+        """)
+        rows = cur.fetchall()
+        unsafe = []
+        for child_schema, child_table, child_col, parent_schema, parent_table, parent_col, identity, default_expr in rows:
+            is_serial = bool(identity) or bool(default_expr and "nextval(" in str(default_expr).lower())
+            if is_serial:
+                unsafe.append(f"{child_schema}.{child_table}.{child_col} -> {parent_schema}.{parent_table}.{parent_col}")
+        if unsafe:
+            raise BackupSchemaError(
+                "Backup ID offset would require remapping foreign keys; "
+                "these serial-key relationships were found: " + "; ".join(unsafe)
+            )
+    finally:
+        cur.close()
+
+
+def _backup_detect_and_rotate_reset_generation(source_conn, destination_conn, generation, tables):
+    """Detect a TRUNCATE/sequence reset even if the source metadata row survived."""
+    reset_tables = []
+    for table in tables:
+        schema_name, table_name = table["schema_name"], table["table_name"]
+        src_meta = _backup_table_columns(source_conn, schema_name, table_name)
+        columns = [x["column_name"] for x in src_meta]
+        pk = _backup_table_pk(source_conn, schema_name, table_name)
+        key_cols = _backup_logical_key_columns(table_name, columns, pk)
+        if len(pk) != 1 or key_cols != pk:
+            continue
+        pk_meta = next((x for x in src_meta if x["column_name"] == pk[0]), None)
+        if not pk_meta or not _backup_is_auto_column(pk_meta) or pk_meta.get("data_type") not in ("smallint", "integer", "bigint"):
+            continue
+        src_cur = source_conn.cursor()
+        try:
+            src_cur.execute(sql.SQL("SELECT COALESCE(MAX({}),0) FROM {}.{}").format(
+                sql.Identifier(pk[0]), sql.Identifier(schema_name), sql.Identifier(table_name)))
+            source_max = int(src_cur.fetchone()[0] or 0)
+        finally:
+            src_cur.close()
+        old_map = _backup_load_map(destination_conn, generation, schema_name, table_name)
+        mapped_max = 0
+        for source_key in old_map:
+            try:
+                key_obj = json.loads(source_key)
+                mapped_max = max(mapped_max, int(key_obj.get(pk[0]) or 0))
+            except Exception:
+                continue
+        if mapped_max and source_max < mapped_max:
+            reset_tables.append(f"{schema_name}.{table_name}: source_max={source_max}, archived_source_max={mapped_max}")
+
+    if not reset_tables:
+        return generation, []
+
+    new_generation = str(uuid.uuid4())
+    cur = source_conn.cursor()
+    try:
+        cur.execute("UPDATE public._backup_instance_meta SET generation_id=%s WHERE singleton=TRUE",
+                    (new_generation,))
+        source_conn.commit()
+    except Exception:
+        source_conn.rollback()
+        raise
+    finally:
+        cur.close()
+    logging.warning("ALL CHAT SERIAL ID RESET DETECTED; new backup generation=%s; tables=%s",
+                    new_generation, reset_tables)
+    return new_generation, reset_tables
+
+
+def _backup_table_has_changes(source_conn, destination_conn, map_generation,
+                              schema_name, table_name, source_meta):
+    columns = [x["column_name"] for x in source_meta]
+    pk = _backup_table_pk(source_conn, schema_name, table_name)
+    dest_pk = _backup_table_pk(destination_conn, schema_name, table_name)
+    if (table_name == "bot_order_payment_messages" and
+            set(columns) >= {"order_id", "user_id", "message_id"} and
+            (not dest_pk or not pk)):
+        pk = []
+    key_cols = _backup_logical_key_columns(table_name, columns, pk)
+    mapped = _backup_load_map(destination_conn, map_generation, schema_name, table_name)
+    cur = source_conn.cursor(name="backup_check_" + uuid.uuid4().hex[:12],
+                             cursor_factory=RealDictCursor)
+    cur.itersize = BACKUP_BATCH_SIZE
+    select_query = sql.SQL("SELECT * FROM {}.{}").format(
+        sql.Identifier(schema_name), sql.Identifier(table_name))
+    if pk or key_cols != columns:
+        select_query += sql.SQL(" ORDER BY {} ").format(
+            sql.SQL(",").join(sql.Identifier(k) for k in key_cols))
+    cur.execute(select_query)
+    try:
+        while True:
+            batch = cur.fetchmany(BACKUP_BATCH_SIZE)
+            if not batch:
+                return False
+            for obj in batch:
+                row = dict(obj)
+                key = _backup_key_text({k: row.get(k) for k in key_cols})
+                old = mapped.get(key)
+                if not old or old.get("source_hash") != _backup_row_hash(row, columns):
+                    return True
+    finally:
+        cur.close()
+
+
+def run_back_db_backup(bot_instance):
+    """Run one incremental backup. Returns a summary dictionary."""
+    if not _BACKUP_RUN_LOCK.acquire(blocking=False):
+        logging.warning("BACKUP SKIPPED: another backup is already running")
+        return {"status": "skipped", "reason": "already_running"}
+
+    source_conn = destination_conn = None
+    run_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc)
+    report_started = False
+    backup_lock_acquired = False
+    totals = {"tables": 0, "rows_seen": 0, "inserted": 0, "updated": 0, "unchanged": 0}
+    table_counts = {}
+    table_results = {}
+    stage = "starting"
+    current_table = None
+    try:
+        stage = "connecting_to_all_chat_db"
+        source_conn = _backup_connect_source()
+        stage = "reading_all_chat_generation"
+        generation = _backup_source_generation(source_conn)
+        stage = "connecting_to_back_db"
+        destination_conn = _backup_connect_destination()
+        stage = "checking_back_db_lock_and_metadata"
+        backup_lock_acquired = _backup_ensure_metadata(destination_conn)
+
+        # Read all table names and row counts first. movies_name is excluded.
+        stage = "listing_all_chat_tables"
+        tables = _backup_order_tables_by_foreign_keys(
+            source_conn, _backup_list_tables(source_conn))
+        stage = "validating_foreign_keys"
+        _backup_validate_fk_targets(source_conn)
+        for t in tables:
+            schema_name, table_name = t["schema_name"], t["table_name"]
+            cur = source_conn.cursor()
+            try:
+                cur.execute(sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
+                    sql.Identifier(schema_name), sql.Identifier(table_name)))
+                table_counts[f"{schema_name}.{table_name}"] = int(cur.fetchone()[0])
+            finally:
+                cur.close()
+
+        # Validate schemas before copying any rows.
+        stage = "validating_table_schemas"
+        schema_cache = {}
+        for t in tables:
+            key = (t["schema_name"], t["table_name"])
+            schema_cache[key] = _backup_schema_check(source_conn, destination_conn, *key)
+
+        # Detect a reused/truncated All Chat database even if its internal
+        # generation marker was accidentally retained. This prevents old
+        # serial IDs (e.g. 1..24) from overwriting earlier archive rows.
+        generation, reset_details = _backup_detect_and_rotate_reset_generation(
+            source_conn, destination_conn, generation, tables)
+
+        # Insert run record only after schema validation.
+        cur = destination_conn.cursor()
+        try:
+            cur.execute("""
+                INSERT INTO public._backup_run_log
+                    (run_id,source_generation,started_at,status,details)
+                VALUES (%s,%s,%s,'checking',%s::jsonb)
+            """, (run_id, generation, started_at,
+                  json.dumps({"row_counts": table_counts}, default=str)))
+            destination_conn.commit()
+        finally:
+            cur.close()
+
+        # Preflight every table before writing. This guarantees the STARTED
+        # report is sent before the first backup row is copied, and a clean
+        # database produces no Telegram notification at all.
+        stage = "checking_for_new_or_changed_rows"
+        changed_tables = []
+        for t in tables:
+            schema_name, table_name = t["schema_name"], t["table_name"]
+            src_meta, _ = schema_cache[(schema_name, table_name)]
+            pk = _backup_table_pk(source_conn, schema_name, table_name)
+            dest_pk = _backup_table_pk(destination_conn, schema_name, table_name)
+            cols = [x["column_name"] for x in src_meta]
+            if (table_name == "bot_order_payment_messages" and
+                    set(cols) >= {"order_id", "user_id", "message_id"} and
+                    (not dest_pk or not pk)):
+                pk = []
+            key_cols = _backup_logical_key_columns(table_name, cols, pk)
+            auto_pk_check = None
+            if len(pk) == 1:
+                pk_meta = next((x for x in src_meta if x["column_name"] == pk[0]), None)
+                if pk_meta and _backup_is_auto_column(pk_meta) and pk_meta.get("data_type") in ("smallint", "integer", "bigint"):
+                    auto_pk_check = pk[0]
+            map_generation = generation if (auto_pk_check is not None and key_cols == pk) else (
+                generation if (auto_pk_check is None and key_cols == pk) else "stable")
+            if _backup_table_has_changes(source_conn, destination_conn, map_generation,
+                                          schema_name, table_name, src_meta):
+                changed_tables.append((schema_name, table_name))
+
+        any_changes = bool(changed_tables)
+        if any_changes:
+            stage = "copying_rows_to_back_db"
+            report_started = True
+
+            for t in tables:
+                schema_name, table_name = t["schema_name"], t["table_name"]
+                current_table = f"{schema_name}.{table_name}"
+                src_meta, dst_meta = schema_cache[(schema_name, table_name)]
+                result = _backup_process_table(
+                    source_conn, destination_conn, generation,
+                    schema_name, table_name, src_meta, dst_meta)
+                table_results[f"{schema_name}.{table_name}"] = result
+                totals["tables"] += 1
+                totals["rows_seen"] += result["rows_seen"]
+                totals["inserted"] += result["inserted"]
+                totals["updated"] += result["updated"]
+                totals["unchanged"] += result["unchanged"]
+        else:
+            stage = "no_changes_recording_check"
+            for t in tables:
+                schema_name, table_name = t["schema_name"], t["table_name"]
+                src_meta, _ = schema_cache[(schema_name, table_name)]
+                cur = source_conn.cursor()
+                try:
+                    cur.execute(sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
+                        sql.Identifier(schema_name), sql.Identifier(table_name)))
+                    rows_seen = int(cur.fetchone()[0])
+                finally:
+                    cur.close()
+                totals["tables"] += 1
+                totals["rows_seen"] += rows_seen
+
+        if not any_changes:
+            cur = destination_conn.cursor()
+            try:
+                cur.execute("""
+                    INSERT INTO public._backup_run_log
+                        (run_id,source_generation,started_at,completed_at,tables_checked,
+                         rows_seen,rows_inserted,rows_updated,status,details)
+                    VALUES (%s,%s,%s,NOW(),%s,%s,0,0,'no_changes',%s::jsonb)
+                    ON CONFLICT(run_id) DO UPDATE SET completed_at=NOW(),status='no_changes',
+                        tables_checked=EXCLUDED.tables_checked,rows_seen=EXCLUDED.rows_seen,
+                        details=EXCLUDED.details
+                """, (run_id, generation, started_at, totals["tables"], totals["rows_seen"],
+                      json.dumps({"row_counts": table_counts}, default=str)))
+                destination_conn.commit()
+            finally:
+                cur.close()
+            logging.info("BACKUP CHECK COMPLETE: no new or changed rows")
+            for t in tables:
+                schema_name, table_name = t["schema_name"], t["table_name"]
+                key = f"{schema_name}.{table_name}"
+                back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
+                source_count = table_counts.get(key, 0)
+                table_results[key] = {"all_chat_rows": source_count, "back_db_rows": back_count,
+                                      "inserted": 0, "updated": 0, "unchanged": source_count}
+            return {"status": "no_changes", "stage": stage,
+                    **totals, "table_counts": table_counts,
+                    "table_results": table_results}
+
+        stage = "writing_backup_run_log"
+        completed_at = datetime.now(timezone.utc)
+        cur = destination_conn.cursor()
+        try:
+            cur.execute("""
+                INSERT INTO public._backup_run_log
+                    (run_id,source_generation,started_at,completed_at,tables_checked,
+                     rows_seen,rows_inserted,rows_updated,status,details)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'success',%s::jsonb)
+                ON CONFLICT(run_id) DO UPDATE SET completed_at=EXCLUDED.completed_at,
+                    tables_checked=EXCLUDED.tables_checked,rows_seen=EXCLUDED.rows_seen,
+                    rows_inserted=EXCLUDED.rows_inserted,rows_updated=EXCLUDED.rows_updated,
+                    status='success',details=EXCLUDED.details
+            """, (run_id, generation, started_at, completed_at, totals["tables"],
+                  totals["rows_seen"], totals["inserted"], totals["updated"],
+                  json.dumps({"row_counts": table_counts, "tables": table_results}, default=str)))
+            destination_conn.commit()
+        finally:
+            cur.close()
+
+        interval_seconds = _backup_interval_seconds()
+        next_run_at = datetime.now().astimezone() + __import__("datetime").timedelta(seconds=interval_seconds)
+        finish = [
+            "🟢 ALL CHAT → BACK DB BACKUP",
+            "━━━━━━━━━━━━━━━━━━",
+            f"📊 TABLES: {len(tables)} | 📦 ALL CHAT ROWS: {totals['rows_seen']:,}",
+            f"🆕 NEW: {totals['inserted']:,} | 🔄 UPDATED: {totals['updated']:,} | ✅ SAME: {totals['unchanged']:,}",
+            "",
+            "📋 TABLES (ALL CHAT = BACK DB):"
+        ]
+        for t in tables:
+            schema_name, table_name = t["schema_name"], t["table_name"]
+            key = f"{schema_name}.{table_name}"
+            result = table_results.get(key, {})
+            source_count = table_counts.get(key, 0)
+            back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
+            finish.append(
+                f"🟢 {table_name} ({source_count:,}) = {table_name} ({back_count:,}) | "
+                f"NEW {result.get('inserted', 0):,} · UPDATED {result.get('updated', 0):,} · "
+                f"SAME {result.get('unchanged', 0):,}"
+            )
+        finish.extend([
+            "━━━━━━━━━━━━━━━━━━",
+            "✅ BACKUP COMPLETED",
+            f"🕒 Time: {completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+            f"⏭ Next: {next_run_at.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+            "🚫 Excluded: movies_name"
+        ])
+        group_result = _backup_send_group_report_chunks(bot_instance, finish)
+        return {"status": "success", "stage": "completed",
+                "group_report": group_result, **totals, "table_counts": table_counts,
+                "table_results": table_results}
+
+    except Exception as exc:
+        logging.exception("BACK DB AUTOMATIC BACKUP FAILED")
+        if destination_conn:
+            try:
+                destination_conn.rollback()
+            except Exception:
+                pass
+        logging.error("Backup failed at stage=%s table=%s: %r", stage, current_table, exc)
+        try:
+            error_lines = [
+                "🔴 BACKUP FAILED",
+                "━━━━━━━━━━━━━━━━━━",
+                f"🕒 Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+                f"⚠️ Stage: {stage}",
+                f"❌ Table: {current_table or 'Not reached'}",
+                f"Error: {type(exc).__name__}: {str(exc)[:1800]}",
+                "No successful completion is being reported."
+            ]
+            _backup_notify(bot_instance, "\n".join(error_lines))
+        except Exception:
+            logging.exception("BACKUP FAILURE REPORT COULD NOT BE SENT")
+        return {"status": "error", "stage": stage,
+                "error_type": type(exc).__name__, "error": str(exc), **totals}
+    finally:
+        if source_conn:
+            try:
+                source_conn.close()
+            except Exception:
+                pass
+        if destination_conn:
+            if backup_lock_acquired:
+                try:
+                    lock_cur = destination_conn.cursor()
+                    lock_cur.execute("SELECT pg_advisory_unlock(%s)", (7348291056712347,))
+                    lock_cur.close()
+                    destination_conn.commit()
+                except Exception:
+                    logging.exception("BACKUP ADVISORY LOCK RELEASE FAILED")
+            try:
+                destination_conn.close()
+            except Exception:
+                pass
+        _BACKUP_RUN_LOCK.release()
+
+
+def _backup_interval_seconds():
+    hour = int(BACKUP_HOUR or 0)
+    mins = int(BACKUP_MINS or 0)
+    if hour < 0 or mins < 0:
+        raise ValueError("BACKUP_HOUR and BACKUP_MINS cannot be negative")
+    if hour and mins:
+        raise ValueError("Set only one: BACKUP_HOUR or BACKUP_MINS; the other must be 0")
+    if hour:
+        return hour * 3600
+    if mins:
+        return mins * 60
+    return 0
+
+
+def _backup_scheduler_loop(bot_instance):
+    """Quiet scheduler: only final success, no-work, or error reports go to the group."""
+    interval = _backup_interval_seconds()
+    if interval <= 0:
+        logging.info("BACKUP DISABLED: BACKUP_HOUR=0 and BACKUP_MINS=0")
+        return
+
+    logging.info("BACKUP scheduler active; interval=%s seconds", interval)
+    while not _BACKUP_STOP_EVENT.wait(interval):
+        try:
+            result = run_back_db_backup(bot_instance)
+            finished_at = datetime.now().astimezone()
+            next_run_at = finished_at + __import__("datetime").timedelta(seconds=interval)
+
+            if result.get("status") == "no_changes":
+                message = (
+                    "ℹ️ NO BACKUP NOW\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"🕒 Time: {finished_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    f"⏭ Next: {next_run_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    "✅ All tables checked; Back DB is already up to date."
+                )
+                _backup_notify(bot_instance, message)
+            elif result.get("status") == "success":
+                # Detailed per-table success report was already sent by run_back_db_backup.
+                logging.info("BACKUP cycle completed successfully: %s", result)
+            elif result.get("status") == "error":
+                # The backup function already sent the single final error report.
+                logging.error("BACKUP cycle failed: stage=%s error=%s", result.get("stage"), result.get("error"))
+            elif result.get("status") == "skipped":
+                logging.warning("BACKUP cycle skipped: %s", result.get("reason"))
+        except Exception as exc:
+            logging.exception("UNHANDLED BACKUP SCHEDULER ERROR")
+            try:
+                _backup_notify(
+                    bot_instance,
+                    "🔴 BACKUP FAILED\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    f"🕒 Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                    f"❌ Scheduler error: {type(exc).__name__}: {str(exc)[:1800]}"
+                )
+            except Exception:
+                logging.exception("SCHEDULER FAILURE MESSAGE COULD NOT BE SENT")
+
+
+def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url=None):
+    """Start the quiet periodic backup after bot and DB URLs are ready."""
+    global _BACKUP_THREAD, _BACKUP_SOURCE_URL_OVERRIDE, _BACKUP_DESTINATION_URL_OVERRIDE
+    global _BACKUP_SCHEDULER_STARTED_AT
+    with _BACKUP_THREAD_LOCK:
+        if _BACKUP_THREAD and _BACKUP_THREAD.is_alive():
+            logging.warning("BACKUP scheduler start ignored: thread is already alive")
+            return False
+        interval = _backup_interval_seconds()
+        if all_chat_database_url:
+            _BACKUP_SOURCE_URL_OVERRIDE = str(all_chat_database_url)
+        if back_db_url:
+            _BACKUP_DESTINATION_URL_OVERRIDE = str(back_db_url)
+        if interval <= 0:
+            logging.info("Automatic backup disabled by settings")
+            return False
+        if bot_instance is None:
+            raise ValueError("Pass the Telegram bot object: start_backup_scheduler(bot)")
+
+        if not BACKUP_REPORT_GROUP_ID:
+            raise ValueError("Set BACKUP_REPORT_GROUP_ID to the backup report group ID")
+
+        _BACKUP_STOP_EVENT.clear()
+        _BACKUP_SCHEDULER_STARTED_AT = datetime.now().astimezone()
+        next_run = _BACKUP_SCHEDULER_STARTED_AT + __import__("datetime").timedelta(seconds=interval)
+
+        _BACKUP_THREAD = threading.Thread(
+            target=_backup_scheduler_loop,
+            args=(bot_instance,),
+            name="back-db-auto-backup",
+            daemon=True,
+        )
+        _BACKUP_THREAD.start()
+        logging.info("BACKUP scheduler thread started; next run=%s", next_run)
+        return True
+
+def stop_backup_scheduler():
+    """Optional graceful stop; normal bot shutdown may simply terminate the daemon."""
+    _BACKUP_STOP_EVENT.set()
+
+
+# ============================================================
+# AUTOMATIC STARTUP — NO MANUAL SCHEDULER CALL REQUIRED
+#
+# IMPORTANT:
+#   Paste this complete system at module level in the MAIN Bot 1 file,
+#   AFTER `bot` and the database URL settings have been defined.
+#   It will then start itself once. Do NOT put it inside a message handler.
+#
+#   It reads BACKUP_HOUR, BACKUP_MINS and BACKUP_REPORT_GROUP_ID from
+#   the settings already defined near the TOP of the main Bot 1 file.
+# ============================================================
+
+_BACKUP_AUTO_BOOTSTRAP_THREAD = None
+_BACKUP_AUTO_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _backup_auto_bootstrap():
+    """Wait briefly for main bot globals, then start the scheduler exactly once."""
+    global _BACKUP_AUTO_BOOTSTRAP_THREAD
+    max_wait_seconds = 180
+    check_every_seconds = 2
+    waited = 0
+    last_reason = None
+
+    while waited <= max_wait_seconds and not _BACKUP_STOP_EVENT.is_set():
+        main_bot = globals().get("bot")
+        source_url = (globals().get("ALL_CHAT_DATABASE_URL")
+                      or os.getenv("ALL_CHAT_DATABASE_URL"))
+        destination_url = (globals().get("BACK_DB_URL")
+                           or os.getenv("BACK_DB_URL"))
+
+        missing = []
+        if main_bot is None:
+            missing.append("bot object")
+        if not source_url:
+            missing.append("ALL_CHAT_DATABASE_URL")
+        if not destination_url:
+            missing.append("BACK_DB_URL")
+
+        if not missing:
+            try:
+                started = start_backup_scheduler(
+                    main_bot,
+                    source_url,
+                    destination_url,
+                )
+                logging.info("BACKUP automatic bootstrap completed; started=%s", started)
+                return
+            except Exception as exc:
+                last_reason = f"{type(exc).__name__}: {exc}"
+                logging.exception("BACKUP AUTOMATIC STARTUP FAILED")
+                return
+
+        last_reason = "Waiting for: " + ", ".join(missing)
+        logging.info("BACKUP auto-start waiting (%ss): %s", waited, last_reason)
+        time.sleep(check_every_seconds)
+        waited += check_every_seconds
+
+    logging.error("BACKUP AUTO-START ABORTED after %s seconds: %s", max_wait_seconds, last_reason)
+
+
+def start_backup_auto_on_import():
+    """Launch the bootstrap thread once when this code is loaded."""
+    global _BACKUP_AUTO_BOOTSTRAP_THREAD
+    with _BACKUP_AUTO_BOOTSTRAP_LOCK:
+        if (_BACKUP_AUTO_BOOTSTRAP_THREAD is not None
+                and _BACKUP_AUTO_BOOTSTRAP_THREAD.is_alive()):
+            logging.warning("BACKUP auto-bootstrap already running; duplicate start ignored")
+            return False
+        _BACKUP_AUTO_BOOTSTRAP_THREAD = threading.Thread(
+            target=_backup_auto_bootstrap,
+            name="back-db-auto-bootstrap",
+            daemon=True,
+        )
+        _BACKUP_AUTO_BOOTSTRAP_THREAD.start()
+        logging.info("BACKUP auto-bootstrap thread launched")
+        return True
+
+
+# This call is intentionally at module level, like the old MOVIES_NAME
+# automatic backup starter. It does not run inside a Telegram message handler.
+start_backup_auto_on_import()
+
+# ============================================================
+# END BACKUP SYSTEM
+# ============================================================
+
+
+
+
+
+
+
+
+
 
 
 
@@ -5281,6 +6501,403 @@ CLIP_MAX_SIZE = 50 * 1024 * 1024
 CLIP_ADMIN_ID = int(ADMIN_ID)
 
 _CLIP_LINK_LOCK = threading.RLock()
+
+
+# ============================================================
+# ADMIN USER ACCESS CONTROL — ALL CHAT DB ONLY
+# ============================================================
+
+USER_ACCESS_WARNING_TEXT = (
+    "Yi hakuri, An dakatar dakai da karbar hoto ko video \n"
+    "Dalili👇\n"
+    "KA KARYA WASU DOKOKI \n"
+    "1: Banda turo bidiyo ko hoto na BATSA\n"
+    "2: Karka turo hoto da yake dauke da hotunan fina finai dayawa\n"
+    "NI BA MUTUM BANE, YANA KAWO MIN CUNKOSO \n\n"
+    "Daga sanda na gano wani hulda mara kyau nakan dakatar da mutum na wasu lokuta kafin na bude shi\n\n"
+    "DAN ALLAH KA KIYAYE \n"
+    "KASAN ME ZAKA TURO A LOKACI NA GABA"
+)
+
+_USER_ACCESS_TABLE_READY = False
+_USER_ACCESS_TABLE_LOCK = threading.RLock()
+
+
+def user_access_ensure_all_chat_schema():
+    """Create/upgrade access-control metadata in All Chat DB only."""
+    global _USER_ACCESS_TABLE_READY
+    if _USER_ACCESS_TABLE_READY:
+        return
+    with _USER_ACCESS_TABLE_LOCK:
+        if _USER_ACCESS_TABLE_READY:
+            return
+        conn = get_all_chat_db_conn()
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS public.user_access_control (
+                    id BIGSERIAL PRIMARY KEY,
+                    control_type TEXT NOT NULL,
+                    user_id BIGINT,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    restriction_type TEXT,
+                    blocked_until TIMESTAMPTZ,
+                    reason TEXT,
+                    bot_mode TEXT DEFAULT 'ON',
+                    response_mode TEXT DEFAULT 'NOTIFY',
+                    user_name TEXT,
+                    username TEXT,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ DEFAULT NOW(),
+                    CONSTRAINT user_access_control_type_check
+                    CHECK (control_type IN ('USER', 'GLOBAL')),
+                    CONSTRAINT user_access_control_status_check
+                    CHECK (status IN ('ACTIVE', 'BLOCKED', 'OFF')),
+                    CONSTRAINT user_access_control_restriction_check
+                    CHECK (restriction_type IS NULL OR restriction_type IN ('TEMPORARY', 'PERMANENT')),
+                    CONSTRAINT user_access_control_bot_mode_check
+                    CHECK (bot_mode IN ('ON', 'OFF')),
+                    CONSTRAINT user_access_control_response_check
+                    CHECK (response_mode IN ('NOTIFY', 'SILENT'))
+                )
+            """)
+            cur.execute("""
+                ALTER TABLE public.user_access_control
+                ADD COLUMN IF NOT EXISTS user_name TEXT
+            """)
+            cur.execute("""
+                ALTER TABLE public.user_access_control
+                ADD COLUMN IF NOT EXISTS username TEXT
+            """)
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS user_access_control_global_unique
+                ON public.user_access_control (control_type)
+                WHERE control_type = 'GLOBAL'
+            """)
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS user_access_control_user_unique
+                ON public.user_access_control (user_id)
+                WHERE control_type = 'USER'
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS user_access_control_blocked_until_idx
+                ON public.user_access_control (blocked_until)
+            """)
+            conn.commit()
+            _USER_ACCESS_TABLE_READY = True
+        except Exception:
+            conn.rollback()
+            logging.exception("USER ACCESS CONTROL SCHEMA CHECK FAILED")
+            raise
+        finally:
+            if cur:
+                cur.close()
+            conn.close()
+
+
+def user_access_admin_only(message):
+    return bool(
+        message and message.from_user
+        and int(message.from_user.id) == int(CLIP_ADMIN_ID)
+    )
+
+
+def user_access_get_user_details(cur, user_id):
+    cur.execute("""
+        SELECT
+            COALESCE(NULLIF(BTRIM(CONCAT_WS(' ', first_name, last_name)), ''), 'Unknown') AS user_name,
+            COALESCE(username, '') AS username
+        FROM public.customers
+        WHERE user_id=%s
+        LIMIT 1
+    """, (int(user_id),))
+    row = cur.fetchone()
+    if row and (row[0] or row[1]):
+        return str(row[0] or "Unknown"), str(row[1] or "")
+    try:
+        telegram_chat = bot.get_chat(int(user_id))
+        first_name = str(getattr(telegram_chat, "first_name", "") or "").strip()
+        last_name = str(getattr(telegram_chat, "last_name", "") or "").strip()
+        full_name = " ".join(x for x in (first_name, last_name) if x) or "Unknown"
+        username = str(getattr(telegram_chat, "username", "") or "")
+        return full_name, username
+    except Exception:
+        return (str(row[0] or "Unknown"), str(row[1] or "")) if row else ("Unknown", "")
+
+
+def user_access_set_user(user_id, status, restriction_type=None,
+                         blocked_until=None, reason=None):
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        user_name, username = user_access_get_user_details(cur, user_id)
+        cur.execute("""
+            INSERT INTO public.user_access_control
+                (control_type, user_id, status, restriction_type,
+                 blocked_until, reason, bot_mode, response_mode,
+                 user_name, username, updated_at)
+            VALUES ('USER', %s, %s, %s, %s, %s, 'ON', 'NOTIFY',
+                    %s, %s, NOW())
+            ON CONFLICT (user_id) WHERE control_type='USER'
+            DO UPDATE SET
+                status=EXCLUDED.status,
+                restriction_type=EXCLUDED.restriction_type,
+                blocked_until=EXCLUDED.blocked_until,
+                reason=EXCLUDED.reason,
+                user_name=EXCLUDED.user_name,
+                username=EXCLUDED.username,
+                updated_at=NOW()
+        """, (
+            int(user_id), status, restriction_type, blocked_until,
+            reason, user_name, username
+        ))
+        conn.commit()
+        return user_name, username
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_set_global(mode):
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO public.user_access_control
+                (control_type, status, bot_mode, response_mode, reason, updated_at)
+            VALUES ('GLOBAL', %s, %s, 'SILENT', NULL, NOW())
+            ON CONFLICT (control_type) WHERE control_type='GLOBAL'
+            DO UPDATE SET
+                status=EXCLUDED.status,
+                bot_mode=EXCLUDED.bot_mode,
+                reason=NULL,
+                updated_at=NOW()
+        """, ('OFF' if mode == 'OFF' else 'ACTIVE', mode))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_check_media(user):
+    """
+    Check only when a private user sends media.
+    Returns: (allowed, temporary_notice).
+    No Back DB access and no background expiry scanner.
+    """
+    user_id = int(user.id)
+    user_access_ensure_all_chat_schema()
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT bot_mode
+            FROM public.user_access_control
+            WHERE control_type='GLOBAL'
+            LIMIT 1
+        """)
+        global_row = cur.fetchone()
+        if global_row and str(global_row[0] or 'ON').upper() == 'OFF':
+            conn.commit()
+            return False, False
+
+        cur.execute("""
+            SELECT status, restriction_type, blocked_until
+            FROM public.user_access_control
+            WHERE control_type='USER' AND user_id=%s
+            LIMIT 1
+        """, (user_id,))
+        row = cur.fetchone()
+        if not row:
+            conn.commit()
+            return True, False
+
+        status = str(row[0] or 'ACTIVE').upper()
+        restriction_type = str(row[1] or '').upper()
+        blocked_until = row[2]
+
+        if status != 'BLOCKED':
+            conn.commit()
+            return True, False
+
+        if restriction_type == 'TEMPORARY' and blocked_until is not None:
+            cur.execute("""
+                UPDATE public.user_access_control
+                SET status='ACTIVE', restriction_type=NULL,
+                    blocked_until=NULL, reason=NULL, updated_at=NOW()
+                WHERE control_type='USER' AND user_id=%s
+                  AND status='BLOCKED' AND blocked_until <= NOW()
+            """, (user_id,))
+            if cur.rowcount:
+                conn.commit()
+                return True, False
+            conn.commit()
+            return False, True
+
+        conn.commit()
+        # Permanent block is silent. Unknown/indefinite block is also silent.
+        return False, False
+    except Exception:
+        conn.rollback()
+        logging.exception("USER ACCESS CHECK FAILED — MEDIA HELD SILENTLY user=%s", user_id)
+        return False, False
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+
+def user_access_parse_duration(value):
+    match = re.fullmatch(r'\s*(\d+)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\s*', value or '', re.I)
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        return None
+    return amount * (3600 if unit in ('h', 'hr', 'hrs', 'hour', 'hours') else 60)
+
+
+def user_access_command_target(message, command):
+    parts = (message.text or '').strip().split()
+    if command == 'stop':
+        if len(parts) == 3:
+            duration_text, target_text = parts[1], parts[2]
+        elif len(parts) == 2 and message.reply_to_message and message.reply_to_message.from_user:
+            duration_text = parts[1]
+            target_text = str(message.reply_to_message.from_user.id)
+        else:
+            return None, None
+        seconds = user_access_parse_duration(duration_text)
+        if not seconds:
+            return None, None
+        try:
+            target_id = int(target_text)
+        except Exception:
+            return None, None
+        return target_id, seconds
+    if len(parts) == 2:
+        try:
+            return int(parts[1]), None
+        except Exception:
+            return None, None
+    if len(parts) == 1 and message.reply_to_message and message.reply_to_message.from_user:
+        return int(message.reply_to_message.from_user.id), None
+    return None, None
+
+
+@bot.message_handler(commands=['block'])
+def user_access_block_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, _ = user_access_command_target(message, 'block')
+    if not target_id or target_id <= 0:
+        bot.reply_to(message, "Amfani: /block\\nUSER_ID")
+        return
+    try:
+        name, username = user_access_set_user(
+            target_id, 'BLOCKED', 'PERMANENT', None,
+            'Admin permanent block'
+        )
+        bot.reply_to(
+            message,
+            f"🚫 An block user.\\nSuna: {name}\\nUsername: @{username or 'Babu username'}\\nID: {target_id}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /block FAILED")
+        bot.reply_to(message, f"❌ An kasa block user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['unblock'])
+def user_access_unblock_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, _ = user_access_command_target(message, 'unblock')
+    if not target_id or target_id <= 0:
+        bot.reply_to(message, "Amfani: /unblock\\nUSER_ID")
+        return
+    try:
+        name, username = user_access_set_user(
+            target_id, 'ACTIVE', None, None, None
+        )
+        bot.reply_to(
+            message,
+            f"✅ An bude user.\\nSuna: {name}\\nUsername: @{username or 'Babu username'}\\nID: {target_id}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /unblock FAILED")
+        bot.reply_to(message, f"❌ An kasa unblock user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['stop'])
+def user_access_stop_command(message):
+    if not user_access_admin_only(message):
+        return
+    target_id, seconds = user_access_command_target(message, 'stop')
+    if not target_id or target_id <= 0 or not seconds:
+        bot.reply_to(
+            message,
+            "Amfani:\\n/stop 1h USER_ID\\n/stop 30h USER_ID\\n/stop 20mins USER_ID"
+        )
+        return
+    try:
+        from datetime import timedelta
+        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        name, username = user_access_set_user(
+            target_id, 'BLOCKED', 'TEMPORARY', until,
+            f'Temporary restriction for {seconds} seconds'
+        )
+        bot.reply_to(
+            message,
+            f"⏳ An dakatar da user na {seconds} seconds.\\n"
+            f"Suna: {name}\\nUsername: @{username or 'Babu username'}\\n"
+            f"ID: {target_id}\\n"
+            f"An dakatar: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\\n"
+            f"Za a bude: {until.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+        )
+    except Exception as error:
+        logging.exception("ADMIN /stop FAILED")
+        bot.reply_to(message, f"❌ An kasa dakatar da user: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['stopwork'])
+def user_access_stopwork_command(message):
+    if not user_access_admin_only(message):
+        return
+    try:
+        user_access_set_global('OFF')
+        bot.reply_to(message, "🔴 BOT WORK STOPPED. Ba za a karɓi sabon hoto ko video ba.")
+    except Exception as error:
+        logging.exception("ADMIN /stopwork FAILED")
+        bot.reply_to(message, f"❌ An kasa kashe karɓar aiki: {str(error)[:1000]}")
+
+
+@bot.message_handler(commands=['startwork'])
+def user_access_startwork_command(message):
+    if not user_access_admin_only(message):
+        return
+    try:
+        user_access_set_global('ON')
+        bot.reply_to(message, "🟢 BOT WORK STARTED. An sake buɗe karɓar hoto da video.")
+    except Exception as error:
+        logging.exception("ADMIN /startwork FAILED")
+        bot.reply_to(message, f"❌ An kasa buɗe karɓar aiki: {str(error)[:1000]}")
+
+
 
 
 # ============================================================
@@ -5585,6 +7202,12 @@ def bot1_clip_video_receiver(message):
     if not video_info:
         return
 
+    access_allowed, temporary_notice = user_access_check_media(message.from_user)
+    if not access_allowed:
+        if temporary_notice:
+            bot.reply_to(message, USER_ACCESS_WARNING_TEXT)
+        return
+
     if video_info["file_size"] <= 0:
         bot.reply_to(message, "❌ Ba a iya karanta girman bidiyon ba.")
         return
@@ -5783,7 +7406,9 @@ def bot1_clip_video_no_callback(call):
 # Uses the existing bot and existing database connection functions.
 # All Chat DB: customers, tasks, chat_messages,
 #              bot_order, bot_order_items
-# Back DB:     movies_name + exceptional missing-record recovery only (via get_back_db_conn()).
+# Back DB:     movies_name + exact-identity recovery only (via get_back_db_conn()).
+# Task identity is UUID; bot_order identity is its stable TEXT order UUID.
+# Archive-only BIGSERIAL IDs are never used to identify tasks/orders.
 # Task creation, task polling, worker scans, and new task inserts remain All Chat DB-only.
 # Movie DB:    items (via get_conn())
 # ============================================================
@@ -7254,37 +8879,42 @@ def group_clip_send_payment_to_user(user_id,order_id,amount,movie_title,movie_ye
 
 
 def group_clip_pending_count(user_id):
-    conn = get_all_chat_db_conn()
-    cur = None
-    try:
+    """Count distinct unpaid AI orders; an All Chat paid row overrides stale Back state."""
+    user_id = int(user_id)
+    def read_order_states(conn):
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM bot_order WHERE user_id=%s AND paid=0 AND type='AI order'",(int(user_id),))
-        count = int(cur.fetchone()[0] or 0)
+        try:
+            cur.execute("SELECT id,paid FROM bot_order WHERE user_id=%s AND type='AI order'", (user_id,))
+            return {str(row[0]): int(row[1] or 0) for row in (cur.fetchall() or []) if row and row[0]}
+        finally:
+            cur.close()
+
+    all_conn = get_all_chat_db_conn()
+    try:
+        all_states = read_order_states(all_conn)
     finally:
-        if cur: cur.close()
-        conn.close()
+        all_conn.close()
 
-    if count:
-        return count
-
-    # Pending-order count is a read-only recovery lookup; never create/update
-    # orders or tasks in Back from this function.
     back_conn = None
-    back_cur = None
     try:
         back_conn = get_back_db_conn()
-        back_cur = back_conn.cursor()
-        back_cur.execute("SELECT COUNT(*) FROM bot_order WHERE user_id=%s AND paid=0 AND type='AI order'",(int(user_id),))
-        count = int(back_cur.fetchone()[0] or 0)
-        if count:
-            logging.warning("PENDING ORDER COUNT RECOVERED FROM BACK DB user=%s count=%s", user_id, count)
-        return count
+        back_states = read_order_states(back_conn)
     except Exception:
-        logging.exception("BACK DB PENDING ORDER COUNT LOOKUP FAILED user=%s", user_id)
-        return 0
+        logging.exception("BACK DB PENDING ORDER COMPLETENESS CHECK FAILED user=%s", user_id)
+        back_states = {}
     finally:
-        if back_cur: back_cur.close()
-        if back_conn: back_conn.close()
+        if back_conn:
+            back_conn.close()
+
+    pending_ids = {oid for oid, paid in all_states.items() if paid == 0}
+    for oid, paid in back_states.items():
+        if paid != 0:
+            continue
+        # If All Chat has the same exact order ID marked paid, never resurrect it.
+        if oid in all_states and all_states[oid] != 0:
+            continue
+        pending_ids.add(oid)
+    return len(pending_ids)
 
 
 def group_clip_send_pending_limit_notice(message):
@@ -7332,135 +8962,110 @@ def group_clip_send_pending_block(message, task_id):
 
 
 def group_clip_fetch_pending_orders_with_back_fallback(user_id):
-    """Fetch pending orders from All Chat; consult Back only when none exist."""
+    """Return every exact pending order for this user, merging missing Back rows.
+
+    A list operation cannot know whether it is incomplete from All Chat alone.
+    Therefore this user-triggered View Pending Orders lookup checks Back's
+    pending-order index/list too, but All Chat rows remain authoritative and
+    Back rows are added only when their exact order ID is absent.
+    """
     user_id = int(user_id)
-    orders = []
-    conn = None
-    cur = None
-    try:
-        conn = get_all_chat_db_conn()
+
+    def fetch_orders(conn):
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("""
-            SELECT o.id,o.user_id,o.amount,o.task_id,o.selected_movie_title,
-                   o.selected_movie_year,o.created_at,t.payload
-            FROM bot_order o LEFT JOIN tasks t ON t.task_id=o.task_id
-            WHERE o.user_id=%s AND o.paid=0 AND o.type='AI order'
-            ORDER BY o.created_at ASC
-        """, (user_id,))
-        orders = cur.fetchall() or []
-    finally:
-        if cur:
+        try:
+            cur.execute("""SELECT o.id,o.user_id,o.amount,o.paid,o.type,o.task_id,o.group_key,o.selected_movie_title,
+                       o.selected_movie_year,o.created_at,t.payload
+                FROM bot_order o LEFT JOIN tasks t ON t.task_id=o.task_id
+                WHERE o.user_id=%s AND o.type='AI order'
+                ORDER BY o.created_at ASC""", (user_id,))
+            return cur.fetchall() or []
+        finally:
             cur.close()
-        if conn:
-            conn.close()
 
-    if orders:
-        # Keep All Chat authoritative. Only inspect Back for an individual order
-        # whose important display/payment fields are missing.
-        for order in orders:
-            missing_order_fields = [k for k in ("user_id", "amount", "task_id", "selected_movie_title")
-                                    if order.get(k) in (None, "")]
-            if not missing_order_fields:
-                continue
-            back_conn = None
-            back_cur = None
-            try:
-                back_conn = get_back_db_conn()
-                back_cur = back_conn.cursor(cursor_factory=RealDictCursor)
-                back_cur.execute("""SELECT id,user_id,amount,task_id,selected_movie_title,
-                    selected_movie_year,created_at FROM bot_order WHERE id=%s LIMIT 1""",
-                    (str(order.get("id")),))
-                backup_order = back_cur.fetchone() or {}
-                for key, value in backup_order.items():
-                    if order.get(key) in (None, "") and value not in (None, ""):
-                        order[key] = value
-            except Exception:
-                logging.exception("PENDING ORDER MISSING FIELDS BACKUP LOOKUP FAILED order=%s", order.get("id"))
-            finally:
-                if back_cur:
-                    back_cur.close()
-                if back_conn:
-                    back_conn.close()
-        return orders, "all_chat"
+    all_conn = get_all_chat_db_conn()
+    try:
+        all_orders = fetch_orders(all_conn)
+    finally:
+        all_conn.close()
 
+    all_by_id = {}
+    by_id = {}
+    for order in all_orders:
+        oid = str(order.get("id") or "")
+        if not oid or int(order.get("user_id") or 0) != user_id:
+            continue
+        all_by_id[oid] = order
+        if int(order.get("paid") or 0) == 0:
+            by_id[oid] = order
+
+    # This is a user-requested completeness check, not task polling. It avoids
+    # hiding an older pending order that survived only in Back after DB rotation.
+    back_orders = []
     back_conn = None
-    back_cur = None
     try:
         back_conn = get_back_db_conn()
-        back_cur = back_conn.cursor(cursor_factory=RealDictCursor)
-        back_cur.execute("""
-            SELECT id,user_id,amount,task_id,selected_movie_title,
-                   selected_movie_year,created_at
-            FROM bot_order
-            WHERE user_id=%s AND paid=0 AND type='AI order'
-            ORDER BY created_at ASC
-        """, (user_id,))
-        orders = back_cur.fetchall() or []
+        back_orders = fetch_orders(back_conn)
+    except Exception:
+        logging.exception("PENDING ORDER BACKUP COMPLETENESS CHECK FAILED; retaining All Chat results")
     finally:
-        if back_cur:
-            back_cur.close()
         if back_conn:
             back_conn.close()
 
-    # Task payloads remain sourced from All Chat only. Pending order records
-    # recovered from Back can still be displayed even if their task was pruned.
-    for order in orders:
-        order["payload"] = {}
-        task_id = order.get("task_id")
-        if not task_id:
+    for back_order in back_orders:
+        oid = str(back_order.get("id") or "")
+        if not oid or int(back_order.get("user_id") or 0) != user_id:
             continue
-        task_conn = None
-        task_cur = None
-        try:
-            task_conn = get_all_chat_db_conn()
-            task_cur = task_conn.cursor(cursor_factory=RealDictCursor)
-            task_cur.execute(
-                "SELECT payload FROM tasks WHERE task_id=%s LIMIT 1",
-                (str(task_id),)
-            )
-            task_row = task_cur.fetchone()
-            if task_row:
-                order["payload"] = task_row.get("payload") or {}
-        except Exception:
-            logging.exception("PENDING ORDER TASK PAYLOAD LOOKUP FAILED task=%s", task_id)
-        finally:
-            if task_cur:
-                task_cur.close()
-            if task_conn:
-                task_conn.close()
+        if int(back_order.get("paid") or 0) != 0:
+            continue
+        all_version = all_by_id.get(oid)
+        if all_version and int(all_version.get("paid") or 0) != 0:
+            # A stale unpaid backup copy must not revive an order already paid
+            # in the active All Chat database.
+            continue
+        current = by_id.get(oid)
+        if current is None:
+            back_order["payload"] = group_clip_json_dict(back_order.get("payload"))
+            by_id[oid] = back_order
+            logging.warning("PENDING ORDER RECOVERED FROM BACK DB user=%s order=%s", user_id, oid)
+            continue
+        conflicts = []
+        for key in ("user_id", "task_id", "group_key", "type"):
+            av, bv = current.get(key), back_order.get(key)
+            if av not in (None, "", 0) and bv not in (None, "", 0) and str(av) != str(bv):
+                conflicts.append(key)
+        if conflicts:
+            logging.error("PENDING ORDER BACKUP ROW REJECTED order=%s fields=%s", oid, conflicts)
+            continue
+        for key in ("amount", "task_id", "selected_movie_title", "selected_movie_year", "created_at"):
+            if current.get(key) in (None, "", 0) and back_order.get(key) not in (None, "", 0):
+                current[key] = back_order[key]
+        current_payload = group_clip_json_dict(current.get("payload"))
+        back_payload = group_clip_json_dict(back_order.get("payload"))
+        for key, value in back_payload.items():
+            if current_payload.get(key) in (None, "") and value not in (None, ""):
+                current_payload[key] = value
+        current["payload"] = current_payload
 
-        # Pending-order response needs the original Telegram source IDs to
-        # resend the user's clip with the payment buttons. Back is consulted
-        # only if those fields are absent from All Chat.
-        current_payload = group_clip_json_dict(order.get("payload"))
-        missing_source = [key for key in ("telegram_chat_id", "telegram_message_id")
-                          if current_payload.get(key) in (None, "")]
-        if missing_source:
-            back_task_conn = None
-            back_task_cur = None
-            try:
-                back_task_conn = get_back_db_conn()
-                back_task_cur = back_task_conn.cursor(cursor_factory=RealDictCursor)
-                back_task_cur.execute("SELECT payload FROM tasks WHERE task_id=%s LIMIT 1", (str(task_id),))
-                back_task_row = back_task_cur.fetchone()
-                back_payload = group_clip_json_dict(back_task_row.get("payload") if back_task_row else {})
-                for key in missing_source:
-                    if back_payload.get(key) not in (None, ""):
-                        current_payload[key] = back_payload[key]
-                order["payload"] = current_payload
-                if any(current_payload.get(key) for key in missing_source):
-                    logging.warning("PENDING ORDER SOURCE MESSAGE RECOVERED FROM BACK DB task=%s", task_id)
-            except Exception:
-                logging.exception("PENDING ORDER BACKUP TASK PAYLOAD LOOKUP FAILED task=%s", task_id)
-            finally:
-                if back_task_cur:
-                    back_task_cur.close()
-                if back_task_conn:
-                    back_task_conn.close()
+    orders = list(by_id.values())
+    orders.sort(key=lambda x: str(x.get("created_at") or ""))
 
-    if orders:
-        logging.warning("PENDING ORDERS RECOVERED FROM BACK DB user=%s count=%s", user_id, len(orders))
-    return orders, "back"
+    # Recover only missing source Telegram identifiers by the exact task UUID.
+    for order in orders:
+        payload = group_clip_json_dict(order.get("payload"))
+        task_id = str(order.get("task_id") or "").strip()
+        missing = [k for k in ("telegram_chat_id", "telegram_message_id") if payload.get(k) in (None, "")]
+        if task_id and missing:
+            task_row, task_source = group_clip_fetch_task_with_back_fallback(
+                task_id, required_payload_keys=missing, expected_user_id=user_id)
+            saved = group_clip_json_dict(task_row.get("payload") if task_row else {})
+            for key in missing:
+                if payload.get(key) in (None, "") and saved.get(key) not in (None, ""):
+                    payload[key] = saved[key]
+            order["payload"] = payload
+            if task_source == "back":
+                logging.warning("PENDING ORDER SOURCE IDS RECOVERED FROM BACK task=%s", task_id)
+    return orders, ("all_chat" if all_orders else ("back" if orders else "all_chat"))
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data and c.data == "ai_view_orders"))
@@ -7559,55 +9164,104 @@ def group_clip_view_pending_orders(call):
 
 
 
-def group_clip_fetch_task_with_back_fallback(task_id, required_payload_keys=None):
-    """Read a specific task from All Chat; read Back only when row/required data is missing.
+def _group_clip_task_identity_conflicts(all_row, back_row):
+    """Return identity fields that disagree; never merge records across identities."""
+    if not all_row or not back_row:
+        return []
+    conflicts = []
+    if str(all_row.get("task_id") or "") != str(back_row.get("task_id") or ""):
+        conflicts.append("task_id")
+    if all_row.get("user_id") not in (None, "") and back_row.get("user_id") not in (None, ""):
+        if int(all_row["user_id"]) != int(back_row["user_id"]):
+            conflicts.append("user_id")
+    ap = group_clip_json_dict(all_row.get("payload"))
+    bp = group_clip_json_dict(back_row.get("payload"))
+    for key in (
+        "source", "user_id", "telegram_chat_id", "telegram_message_id",
+        "user_photo_chat_id", "user_photo_message_id", "file_unique_id",
+        "checker_chat_id", "checker_message_id"
+    ):
+        av, bv = ap.get(key), bp.get(key)
+        if av not in (None, "", 0) and bv not in (None, "", 0) and str(av) != str(bv):
+            conflicts.append("payload." + key)
+    return conflicts
 
-    This helper is for user-facing recovery and Movie Checker actions only.
-    It is deliberately NOT used by the periodic task worker or task creation.
+
+def group_clip_fetch_task_with_back_fallback(task_id, required_payload_keys=None,
+                                             expected_user_id=None):
+    """Fetch one exact UUID task from All Chat; consult Back only for missing data.
+
+    A task UUID is the immutable identity. Numeric chat_messages IDs and any
+    shifted archive serial IDs are never used to identify a task. If a Back row
+    conflicts on user/source Telegram identity, it is rejected rather than merged.
     """
     task_id = str(task_id or "").strip()
     if not task_id:
+        return None, "all_chat"
+    try:
+        task_id = str(uuid.UUID(task_id))
+    except Exception:
+        logging.warning("TASK FALLBACK REJECTED: invalid UUID identity=%r", task_id)
         return None, "all_chat"
 
     def read_task(conn):
         cur = None
         try:
             cur = conn.cursor(cursor_factory=RealDictCursor)
-            cur.execute("SELECT task_id,user_id,payload,status,result_json FROM tasks WHERE task_id=%s LIMIT 1", (task_id,))
-            return cur.fetchone()
+            cur.execute("""SELECT task_id,user_id,payload,status,result_json
+                FROM tasks WHERE task_id=%s LIMIT 1""", (task_id,))
+            row = cur.fetchone()
+            if row and str(row.get("task_id")) != task_id:
+                raise LookupError("Database returned a task with a different UUID")
+            return row
         finally:
             if cur:
                 cur.close()
 
-    all_row = None
-    conn = None
+    conn = get_all_chat_db_conn()
     try:
-        conn = get_all_chat_db_conn()
         all_row = read_task(conn)
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
     required_payload_keys = list(required_payload_keys or [])
     all_payload = group_clip_json_dict(all_row.get("payload") if all_row else {})
-    missing = (not all_row) or (all_row.get("user_id") in (None, "")) or (all_row.get("status") in (None, "")) \
-        or any(all_payload.get(k) in (None, "") for k in required_payload_keys)
+    if expected_user_id not in (None, "") and all_row and all_row.get("user_id") not in (None, ""):
+        if int(all_row.get("user_id") or 0) != int(expected_user_id):
+            logging.error("TASK IDENTITY MISMATCH IN ALL CHAT task=%s expected_user=%s actual_user=%s",
+                          task_id, expected_user_id, all_row.get("user_id"))
+            return None, "identity_mismatch"
+
+    missing = ((not all_row) or all_row.get("user_id") in (None, "") or
+               all_row.get("status") in (None, "") or
+               any(all_payload.get(k) in (None, "") for k in required_payload_keys))
     if not missing:
         all_row["payload"] = all_payload
         return all_row, "all_chat"
 
-    back_conn = None
+    back_conn = get_back_db_conn()
     try:
-        back_conn = get_back_db_conn()
         back_row = read_task(back_conn)
     finally:
-        if back_conn:
-            back_conn.close()
+        back_conn.close()
 
     if not back_row:
         if all_row:
             all_row["payload"] = all_payload
         return all_row, "all_chat"
+
+    if expected_user_id not in (None, "") and int(back_row.get("user_id") or 0) != int(expected_user_id):
+        logging.error("TASK BACKUP IDENTITY REJECTED task=%s expected_user=%s actual_user=%s",
+                      task_id, expected_user_id, back_row.get("user_id"))
+        return all_row, "identity_mismatch"
+
+    conflicts = _group_clip_task_identity_conflicts(all_row, back_row)
+    if conflicts:
+        logging.error("TASK BACKUP ROW REJECTED — IDENTITY CONFLICT task=%s fields=%s",
+                      task_id, conflicts)
+        if all_row:
+            all_row["payload"] = all_payload
+        return all_row, "identity_mismatch"
 
     back_payload = group_clip_json_dict(back_row.get("payload"))
     if not all_row:
@@ -7624,49 +9278,84 @@ def group_clip_fetch_task_with_back_fallback(task_id, required_payload_keys=None
         if merged.get(key) in (None, "") and back_row.get(key) not in (None, ""):
             merged[key] = back_row[key]
     merged["payload"] = merged_payload
-    if any(all_payload.get(k) in (None, "") and back_payload.get(k) not in (None, "") for k in required_payload_keys):
+    if any(all_payload.get(k) in (None, "") and back_payload.get(k) not in (None, "")
+           for k in required_payload_keys):
         logging.warning("TASK REQUIRED FIELDS RECOVERED FROM BACK DB task=%s", task_id)
     return merged, "all_chat"
 
 
 def group_clip_update_task_with_back_fallback(task_id, values, status=None):
-    """Update an existing task in All Chat; if the task row is absent, update Back.
+    """Update All Chat first; update Back only when the exact UUID row is absent.
 
-    New task inserts and periodic task polling remain All Chat-only.
+    A connection/query failure is NOT interpreted as a missing row and never
+    causes a blind write to Back DB.
     """
     task_id = str(task_id or "").strip()
     if not task_id:
         return False, "all_chat"
+    try:
+        task_id = str(uuid.UUID(task_id))
+    except Exception:
+        logging.error("TASK UPDATE REJECTED: invalid UUID %r", task_id)
+        return False, "identity_mismatch"
     payload_json = json.dumps(values or {})
-    for source in ("all_chat", "back"):
-        conn = get_all_chat_db_conn() if source == "all_chat" else get_back_db_conn()
-        cur = None
-        try:
-            cur = conn.cursor()
-            if status is None:
-                cur.execute("""UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
-                    updated_at=NOW() WHERE task_id=%s""", (payload_json, task_id))
-            else:
-                cur.execute("""UPDATE tasks SET status=%s,
-                    payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
-                    updated_at=NOW() WHERE task_id=%s""", (status, payload_json, task_id))
-            changed = cur.rowcount
+
+    # All Chat connection errors propagate; they must not trigger a Back write.
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        if status is None:
+            cur.execute("""UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW() WHERE task_id=%s""", (payload_json, task_id))
+        else:
+            cur.execute("""UPDATE tasks SET status=%s,
+                payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW() WHERE task_id=%s""", (status, payload_json, task_id))
+        changed = cur.rowcount
+        if changed:
             conn.commit()
-            if changed:
-                if source == "back":
-                    logging.warning("TASK UPDATE RECOVERED IN BACK DB task=%s", task_id)
-                return True, source
-        except Exception:
-            conn.rollback()
-            if source == "back":
-                logging.exception("BACK DB TASK UPDATE FAILED task=%s", task_id)
-                raise
-            logging.exception("ALL CHAT TASK UPDATE FAILED task=%s; trying Back DB", task_id)
-        finally:
-            if cur:
-                cur.close()
-            conn.close()
-    return False, "all_chat"
+            return True, "all_chat"
+        # Confirm absence in the same healthy All Chat connection.
+        cur.execute("SELECT 1 FROM tasks WHERE task_id=%s LIMIT 1", (task_id,))
+        exists = cur.fetchone() is not None
+        conn.commit()
+        if exists:
+            return False, "all_chat"
+    except Exception:
+        conn.rollback()
+        logging.exception("ALL CHAT TASK UPDATE FAILED; refusing unsafe Back fallback task=%s", task_id)
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    back_conn = get_back_db_conn()
+    back_cur = None
+    try:
+        back_cur = back_conn.cursor()
+        if status is None:
+            back_cur.execute("""UPDATE tasks SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW() WHERE task_id=%s""", (payload_json, task_id))
+        else:
+            back_cur.execute("""UPDATE tasks SET status=%s,
+                payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb,
+                updated_at=NOW() WHERE task_id=%s""", (status, payload_json, task_id))
+        changed = back_cur.rowcount
+        back_conn.commit()
+        if changed:
+            logging.warning("TASK UPDATE RECOVERED IN BACK DB task=%s", task_id)
+            return True, "back"
+        return False, "back"
+    except Exception:
+        back_conn.rollback()
+        logging.exception("BACK DB TASK UPDATE FAILED task=%s", task_id)
+        raise
+    finally:
+        if back_cur:
+            back_cur.close()
+        back_conn.close()
 
 
 def group_clip_recover_task_message_payload(payload, task_id=None, required_keys=None):
@@ -7678,7 +9367,10 @@ def group_clip_recover_task_message_payload(payload, task_id=None, required_keys
     if not task_id or not missing:
         return payload
 
-    task_row, source = group_clip_fetch_task_with_back_fallback(task_id, required_payload_keys=missing)
+    task_row, source = group_clip_fetch_task_with_back_fallback(
+        task_id, required_payload_keys=missing,
+        expected_user_id=payload.get("user_id")
+    )
     saved_payload = group_clip_json_dict(task_row.get("payload") if task_row else {})
     for key in missing:
         if payload.get(key) in (None, "") and saved_payload.get(key) not in (None, ""):
@@ -7946,7 +9638,7 @@ def group_clip_process_completed_task(task_id,payload,result_json):
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            SELECT id,amount,group_key,selected_movie_title,selected_movie_year,
+            SELECT id,user_id,amount,group_key,selected_movie_title,selected_movie_year,
                    checker_chat_id,checker_message_id,task_id
             FROM bot_order WHERE task_id=%s ORDER BY created_at DESC LIMIT 1
         """,(str(task_id),))
@@ -7956,6 +9648,10 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         conn.close()
 
     existing_order_source = "all_chat"
+    if existing and int(existing.get("user_id") or 0) != int(user_id):
+        logging.error("EXISTING AI ORDER IDENTITY MISMATCH task=%s expected_user=%s actual_user=%s",
+                      task_id, user_id, existing.get("user_id"))
+        existing = None
     existing_missing = (not existing) or any(
         existing.get(k) in (None, "") for k in ("id", "amount", "group_key", "selected_movie_title", "task_id")
     )
@@ -7965,19 +9661,30 @@ def group_clip_process_completed_task(task_id,payload,result_json):
         try:
             back_conn = get_back_db_conn()
             back_cur = back_conn.cursor(cursor_factory=RealDictCursor)
-            back_cur.execute("""SELECT id,amount,group_key,selected_movie_title,selected_movie_year,
+            back_cur.execute("""SELECT id,user_id,amount,group_key,selected_movie_title,selected_movie_year,
                 checker_chat_id,checker_message_id,task_id FROM bot_order
                 WHERE task_id=%s ORDER BY created_at DESC LIMIT 1""", (str(task_id),))
             back_existing = back_cur.fetchone()
             if back_existing:
-                if not existing:
+                # task_id is UUID; user_id and task_id must both match the
+                # originating task before any Back order fields are accepted.
+                identity_ok = (
+                    str(back_existing.get("task_id") or "") == str(task_id)
+                    and int(back_existing.get("user_id") or 0) == int(user_id)
+                )
+                if existing and identity_ok:
+                    for key in ("id", "amount", "group_key", "selected_movie_title",
+                                "selected_movie_year", "checker_chat_id", "checker_message_id", "task_id"):
+                        if existing.get(key) in (None, "") and back_existing.get(key) not in (None, ""):
+                            existing[key] = back_existing[key]
+                elif not existing and identity_ok:
                     existing = back_existing
                     existing_order_source = "back"
-                else:
-                    for key, value in back_existing.items():
-                        if existing.get(key) in (None, "") and value not in (None, ""):
-                            existing[key] = value
-                logging.warning("EXISTING AI ORDER FIELDS CHECKED IN BACK DB task=%s order=%s", task_id, back_existing.get("id"))
+                elif not identity_ok:
+                    logging.error("EXISTING AI ORDER BACKUP ROW REJECTED task=%s expected_user=%s actual_user=%s",
+                                  task_id, user_id, back_existing.get("user_id"))
+                logging.warning("EXISTING AI ORDER BACKUP CHECK task=%s order=%s accepted=%s",
+                                task_id, back_existing.get("id"), identity_ok)
         finally:
             if back_cur: back_cur.close()
             if back_conn: back_conn.close()
@@ -8397,21 +10104,34 @@ _AI_ORDER_RECOVERY_SELECT = """
 
 
 def group_clip_fetch_order_with_back_fallback(order_id, required_fields=None):
-    """Read an order from All Chat first; consult Back only for missing required order data."""
-    order = None
-    source = "all_chat"
-    conn = None
-    cur = None
+    """Read the exact TEXT order ID from All Chat; use Back only for missing data.
+
+    bot_order.id is a stable TEXT/UUID business key, not a serial ID. Back rows
+    are accepted only when the exact id and any available user/task/group/type
+    identity fields agree. Similar titles or numeric archive IDs are never used.
+    """
+    order_id = str(order_id or "").strip()
+    if not order_id:
+        return None, "all_chat"
+
+    def read_order(conn):
+        cur = None
+        try:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute(_AI_ORDER_RECOVERY_SELECT, (order_id,))
+            row = cur.fetchone()
+            if row and str(row.get("id") or "") != order_id:
+                raise LookupError("Database returned an order with a different id")
+            return row
+        finally:
+            if cur:
+                cur.close()
+
+    conn = get_all_chat_db_conn()
     try:
-        conn = get_all_chat_db_conn()
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(_AI_ORDER_RECOVERY_SELECT, (str(order_id),))
-        order = cur.fetchone()
+        order = read_order(conn)
     finally:
-        if cur:
-            cur.close()
-        if conn:
-            conn.close()
+        conn.close()
 
     required_fields = tuple(required_fields or (
         "user_id", "amount", "paid", "group_key", "selected_movie_title", "task_id"
@@ -8419,42 +10139,40 @@ def group_clip_fetch_order_with_back_fallback(order_id, required_fields=None):
     missing = (not order) or any(order.get(key) in (None, "") for key in required_fields)
     if order and int(order.get("amount") or 0) <= 0:
         missing = True
-    if missing:
-        back_conn = None
-        back_cur = None
-        try:
-            back_conn = get_back_db_conn()
-            back_cur = back_conn.cursor(cursor_factory=RealDictCursor)
-            back_cur.execute(_AI_ORDER_RECOVERY_SELECT, (str(order_id),))
-            back_order = back_cur.fetchone()
-            if back_order:
-                if not order:
-                    order = back_order
-                    source = "back"
-                    logging.warning(
-                        "AI ORDER RECOVERED FROM BACK DB order=%s; All Chat has no row",
-                        order_id
-                    )
-                else:
-                    # Fill only missing critical fields. Keep All Chat as the
-                    # authoritative row for payment updates whenever it exists.
-                    for key, value in back_order.items():
-                        field_missing = order.get(key) in (None, "")
-                        if key == "amount" and int(order.get("amount") or 0) <= 0:
-                            field_missing = True
-                        if field_missing and value not in (None, ""):
-                            order[key] = value
-                    logging.warning(
-                        "AI ORDER MISSING FIELDS RECOVERED FROM BACK DB order=%s",
-                        order_id
-                    )
-        finally:
-            if back_cur:
-                back_cur.close()
-            if back_conn:
-                back_conn.close()
+    if not missing:
+        return order, "all_chat"
 
-    return order, source
+    back_conn = get_back_db_conn()
+    try:
+        back_order = read_order(back_conn)
+    finally:
+        back_conn.close()
+
+    if not back_order:
+        return order, "all_chat"
+
+    if order:
+        conflicts = []
+        for key in ("id", "user_id", "task_id", "group_key", "type"):
+            av, bv = order.get(key), back_order.get(key)
+            if av not in (None, "", 0) and bv not in (None, "", 0) and str(av) != str(bv):
+                conflicts.append(key)
+        if conflicts:
+            logging.error("ORDER BACKUP ROW REJECTED — IDENTITY CONFLICT order=%s fields=%s",
+                          order_id, conflicts)
+            return order, "identity_mismatch"
+        for key, value in back_order.items():
+            field_missing = order.get(key) in (None, "")
+            if key == "amount" and int(order.get("amount") or 0) <= 0:
+                field_missing = True
+            if field_missing and value not in (None, ""):
+                order[key] = value
+        logging.warning("AI ORDER MISSING FIELDS RECOVERED FROM BACK DB order=%s", order_id)
+        return order, "all_chat"
+
+    # All Chat has no row. The exact TEXT id is the immutable order identity.
+    logging.warning("AI ORDER RECOVERED FROM BACK DB order=%s; All Chat has no row", order_id)
+    return back_order, "back"
 
 
 # ============================================================
@@ -9817,7 +11535,7 @@ def ai_order_fetch_delivery_items(order_id, group_key):
         order_cur.execute("""SELECT item_id,file_id,price,file_name,group_key
             FROM bot_order_items WHERE order_id=%s ORDER BY COALESCE(item_id,0),file_name""",(str(order_id),))
         purchased = order_cur.fetchall() or []
-        order_cur.execute("SELECT selected_movie_title,group_key FROM bot_order WHERE id=%s",(str(order_id),))
+        order_cur.execute("SELECT id,user_id,task_id,selected_movie_title,group_key FROM bot_order WHERE id=%s",(str(order_id),))
         order_row = order_cur.fetchone() or {}
     finally:
         if order_cur:
@@ -9831,6 +11549,7 @@ def ai_order_fetch_delivery_items(order_id, group_key):
         or not any(x.get("file_id") for x in purchased)
         or not (order_row.get("group_key") or group_key)
         or not order_row.get("selected_movie_title")
+        or str(order_row.get("group_key") or group_key or "").startswith("MC-")
     )
     if needs_back_recovery:
         back_conn = None
@@ -9838,31 +11557,62 @@ def ai_order_fetch_delivery_items(order_id, group_key):
         try:
             back_conn = get_back_db_conn()
             back_cur = back_conn.cursor(cursor_factory=RealDictCursor)
-            back_cur.execute("SELECT selected_movie_title,group_key FROM bot_order WHERE id=%s LIMIT 1", (str(order_id),))
+            back_cur.execute("SELECT id,user_id,task_id,selected_movie_title,group_key FROM bot_order WHERE id=%s LIMIT 1", (str(order_id),))
             back_order_row = back_cur.fetchone() or {}
             back_cur.execute("""SELECT item_id,file_id,price,file_name,group_key
                 FROM bot_order_items WHERE order_id=%s ORDER BY COALESCE(item_id,0),file_name""", (str(order_id),))
             back_purchased = back_cur.fetchall() or []
 
-            if not order_row:
-                order_row = back_order_row
-            else:
-                for key, value in back_order_row.items():
-                    if order_row.get(key) in (None, "") and value not in (None, ""):
-                        order_row[key] = value
+            expected_group = (order_row or {}).get("group_key") or group_key
+            back_identity_ok = bool(back_order_row) and str(back_order_row.get("id") or "") == str(order_id)
+            if order_row and back_order_row:
+                for identity_field in ("user_id", "task_id", "group_key"):
+                    av = order_row.get(identity_field)
+                    bv = back_order_row.get(identity_field)
+                    if av not in (None, "", 0) and bv not in (None, "", 0) and str(av) != str(bv):
+                        back_identity_ok = False
+                        logging.error("DELIVERY BACK ORDER REJECTED order=%s identity_field=%s", order_id, identity_field)
+                        break
+            if expected_group and back_order_row.get("group_key") not in (None, "", expected_group):
+                back_identity_ok = False
+                logging.error("DELIVERY BACK GROUP KEY MISMATCH order=%s expected=%s actual=%s",
+                              order_id, expected_group, back_order_row.get("group_key"))
 
-            if not any(x.get("file_id") for x in purchased) and any(x.get("file_id") for x in back_purchased):
-                purchased = back_purchased
-                logging.warning("AI ORDER ITEMS RECOVERED FROM BACK DB order=%s", order_id)
-            if back_order_row or back_purchased:
-                logging.warning("AI DELIVERY METADATA CHECKED IN BACK DB order=%s", order_id)
+            if back_identity_ok:
+                if not order_row:
+                    order_row = back_order_row
+                else:
+                    for key, value in back_order_row.items():
+                        if order_row.get(key) in (None, "") and value not in (None, ""):
+                            order_row[key] = value
+                # Merge only exact order-owned item rows. item_id is the
+                # catalogue identity; NULL item_id uploads are deduped by file_id.
+                merged_items = list(purchased)
+                seen_items = {(str(x.get("item_id")), str(x.get("file_id"))) for x in merged_items}
+                for item in back_purchased:
+                    key = (str(item.get("item_id")), str(item.get("file_id")))
+                    if item.get("file_id") and key not in seen_items:
+                        merged_items.append(item)
+                        seen_items.add(key)
+                if len(merged_items) != len(purchased):
+                    logging.warning("AI ORDER ITEMS SUPPLEMENTED FROM BACK DB order=%s added=%s",
+                                    order_id, len(merged_items) - len(purchased))
+                purchased = merged_items
+            if back_identity_ok and (back_order_row or back_purchased):
+                logging.warning("AI DELIVERY BACKUP IDENTITY VERIFIED order=%s", order_id)
         finally:
             if back_cur:
                 back_cur.close()
             if back_conn:
                 back_conn.close()
 
-    group_key = group_key or order_row.get("group_key")
+    saved_group_key = order_row.get("group_key")
+    if group_key and saved_group_key and str(group_key) != str(saved_group_key):
+        raise LookupError(
+            f"Order group_key mismatch for exact order {order_id}: "
+            f"requested={group_key!r}, stored={saved_group_key!r}"
+        )
+    group_key = saved_group_key or group_key
 
     # Prefer the catalogue group when it exists: every file under the group_key
     # belongs to this delivery. Keep order-owned file_id overrides when present.
@@ -11193,6 +12943,8 @@ def group_clip_ai_review_receive_text(message):
 
 
 
+
+
 # ============================================================
 # ALG AITA BOT — INDEPENDENT PHOTO IDENTIFICATION SYSTEM
 # Paste this complete file BELOW AllFilmsyste_modified.py content
@@ -11823,8 +13575,13 @@ def photo_system_get_open_task(task_id, checker_message):
 
 
 def photo_system_mark_admin_touched(task_id):
-    """Atomically reserve a photo task in All Chat; use Back only if its row is absent."""
-    task_row, _ = group_clip_fetch_task_with_back_fallback(
+    """Atomically claim the exact photo task; use Back only if absent in All Chat.
+
+    Database connection/query failures do not trigger a Back write. The UUID,
+    source marker and Movie Checker message identity are validated before this
+    function is called by the callback handlers.
+    """
+    task_row, task_source = group_clip_fetch_task_with_back_fallback(
         task_id,
         required_payload_keys=["source", "photo_admin_touched", "photo_admin_timeout", "photo_forwarded_to_clip"]
     )
@@ -11841,38 +13598,65 @@ def photo_system_mark_admin_touched(task_id):
         "photo_admin_touched": True,
         "photo_admin_touched_at": datetime.now(timezone.utc).isoformat()
     })
-    for source in ("all_chat", "back"):
-        conn = get_all_chat_db_conn() if source == "all_chat" else get_back_db_conn()
-        cur = None
-        try:
-            cur = conn.cursor()
-            cur.execute("""UPDATE tasks
-                SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb, updated_at=NOW()
-                WHERE task_id=%s
-                  AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
-                  AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
-                  AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
-            """, (update_json, str(task_id)))
-            changed = cur.rowcount == 1
+
+    # First attempt in All Chat. If the row exists but is already claimed,
+    # do not try Back and accidentally claim an older copy.
+    conn = get_all_chat_db_conn()
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute("""UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb, updated_at=NOW()
+            WHERE task_id=%s
+              AND status='check'
+              AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
+              AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
+        """, (update_json, str(task_id)))
+        if cur.rowcount == 1:
             conn.commit()
-            if changed:
-                logging.info("PHOTO ADMIN TASK CLAIMED source=%s task=%s", source, task_id)
-                return True
-            if source == "all_chat":
-                cur.execute("SELECT 1 FROM tasks WHERE task_id=%s LIMIT 1", (str(task_id),))
-                if cur.fetchone() is not None:
-                    return False
-        except Exception:
-            conn.rollback()
-            if source == "back":
-                logging.exception("PHOTO BACK DB ADMIN-TOUCH FAILED task=%s", task_id)
-                raise
-            logging.exception("PHOTO ALL CHAT ADMIN-TOUCH FAILED task=%s; trying Back", task_id)
-        finally:
-            if cur:
-                cur.close()
-            conn.close()
-    return False
+            logging.info("PHOTO ADMIN TASK CLAIMED source=all_chat task=%s", task_id)
+            return True
+        cur.execute("SELECT 1 FROM tasks WHERE task_id=%s LIMIT 1", (str(task_id),))
+        exists_in_all = cur.fetchone() is not None
+        conn.commit()
+        if exists_in_all:
+            return False
+    except Exception:
+        conn.rollback()
+        logging.exception("PHOTO ALL CHAT CLAIM FAILED; refusing Back fallback task=%s", task_id)
+        raise
+    finally:
+        if cur:
+            cur.close()
+        conn.close()
+
+    # All Chat is healthy and confirmed the exact UUID row is absent.
+    back_conn = get_back_db_conn()
+    back_cur = None
+    try:
+        back_cur = back_conn.cursor()
+        back_cur.execute("""UPDATE tasks
+            SET payload=COALESCE(payload,'{}'::jsonb)||%s::jsonb, updated_at=NOW()
+            WHERE task_id=%s
+              AND status='check'
+              AND COALESCE(payload->>'photo_admin_touched','false') <> 'true'
+              AND COALESCE(payload->>'photo_admin_timeout','false') <> 'true'
+              AND COALESCE(payload->>'photo_forwarded_to_clip','false') <> 'true'
+        """, (update_json, str(task_id)))
+        changed = back_cur.rowcount == 1
+        back_conn.commit()
+        if changed:
+            logging.info("PHOTO ADMIN TASK CLAIMED source=back task=%s", task_id)
+        return changed
+    except Exception:
+        back_conn.rollback()
+        logging.exception("PHOTO BACK DB ADMIN-TOUCH FAILED task=%s", task_id)
+        raise
+    finally:
+        if back_cur:
+            back_cur.close()
+        back_conn.close()
 
 
 def photo_system_delete_original(payload):
@@ -11948,6 +13732,11 @@ def photo_system_complete_checker(call, task_id, status_text):
 )
 def photo_system_receive_photo(message):
     user = message.from_user
+    access_allowed, temporary_notice = user_access_check_media(user)
+    if not access_allowed:
+        if temporary_notice:
+            bot.reply_to(message, USER_ACCESS_WARNING_TEXT)
+        return
     try:
         if group_clip_pending_count(user.id) >= 10:
             group_clip_send_pending_limit_notice(message)
@@ -12610,6 +14399,26 @@ photo_system_start_timeout_worker()
 #END
 
 
+
+
+# ============================================================
+# BACK DB AUTOMATIC BACKUP SCHEDULER
+# Keep Backupfile.py in the same deployment directory.
+# The scheduler is disabled if BACKUP_HOUR and BACKUP_MINS are both 0.
+# ============================================================
+try:
+    from Backupfile import start_backup_scheduler
+
+    start_backup_scheduler(
+        bot,
+        globals().get("ALL_CHAT_DATABASE_URL"),
+        globals().get("BACK_DB_URL")
+    )
+except Exception:
+    logging.exception(
+        "BACK DB AUTOMATIC BACKUP SCHEDULER COULD NOT START. "
+        "Check Backupfile.py settings and database URLs."
+    )
 
 
 
