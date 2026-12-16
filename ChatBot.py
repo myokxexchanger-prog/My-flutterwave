@@ -4958,6 +4958,7 @@ def movies_name_channel_handler(m):
 
 
 
+
 # ============================================================
 # ALGAITA BOT — INCREMENTAL ALL CHAT -> BACK DB ARCHIVE
 # ============================================================
@@ -5985,6 +5986,46 @@ def _backup_table_has_changes(source_conn, destination_conn, map_generation,
         cur.close()
 
 
+def _backup_success_report(bot_instance, destination_conn, tables, table_counts, table_results, totals):
+    """Send exactly one success summary to the backup group; no admin/start messages."""
+    now = datetime.now(timezone.utc)
+    interval = _backup_interval_seconds()
+    next_run = now + __import__("datetime").timedelta(seconds=interval)
+    all_rows = sum(int(value or 0) for value in table_counts.values())
+
+    lines = [
+        "🟢 ALL CHAT → BACK DB BACKUP",
+        "━━━━━━━━━━━━━━━━━━",
+        f"📊 TABLES: {len(tables)} | 📦 ALL CHAT ROWS: {all_rows}",
+        f"🆕 NEW: {totals['inserted']} | 🔄 UPDATED: {totals['updated']} | ✅ SAME: {totals['unchanged']}",
+        "",
+        "📋 TABLES (ALL CHAT = BACK DB):",
+    ]
+
+    for table in tables:
+        schema_name = table["schema_name"]
+        table_name = table["table_name"]
+        key = f"{schema_name}.{table_name}"
+        source_count = int(table_counts.get(key, 0))
+        result = table_results.get(key, {})
+        back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
+        lines.append(
+            f"🟢 {table_name} ({source_count}) = {table_name} ({back_count}) | "
+            f"NEW {int(result.get('inserted', 0))} · "
+            f"UPDATED {int(result.get('updated', 0))} · "
+            f"SAME {int(result.get('unchanged', source_count))}"
+        )
+
+    lines.extend([
+        "━━━━━━━━━━━━━━━━━━",
+        "✅ BACKUP COMPLETED",
+        f"🕒 Time: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        f"⏭ Next: {next_run.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        "🚫 Excluded: movies_name",
+    ])
+    return _backup_send_group_report_chunks(bot_instance, lines, max_chars=3800)
+
+
 def run_back_db_backup(bot_instance):
     """Run one incremental backup. Returns a summary dictionary."""
     if not _BACKUP_RUN_LOCK.acquire(blocking=False):
@@ -6082,15 +6123,8 @@ def run_back_db_backup(bot_instance):
         any_changes = bool(changed_tables)
         if any_changes:
             stage = "copying_rows_to_back_db"
-            report = [
-                "BACKUP STARTED ⏳",
-                f"Time: {started_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-                f"Source generation: {generation}",
-                "",
-                "ALL CHAT DB ROW COUNTS:"
-            ]
-            report.extend(f"{name}: {count:,}" for name, count in table_counts.items())
-            _backup_notify(bot_instance, "\n".join(report))
+            # No STARTED notification: only the final success summary is sent.
+            # Keep this flag so any later failure is still reported to the group.
             report_started = True
 
             for t in tables:
@@ -6137,24 +6171,9 @@ def run_back_db_backup(bot_instance):
             finally:
                 cur.close()
             logging.info("BACKUP CHECK COMPLETE: no new or changed rows")
-            report_lines = [
-                "ALL CHAT → BACK DB BACKUP CHECK COMPLETED ✅",
-                f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-                f"Tables included: {len(tables)} | Excluded: movies_name",
-                f"Total All Chat rows scanned: {totals['rows_seen']:,}",
-                "No new or changed rows needed copying.",
-                "",
-                "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED):"
-            ]
-            for t in tables:
-                schema_name, table_name = t["schema_name"], t["table_name"]
-                key = f"{schema_name}.{table_name}"
-                back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
-                source_count = table_counts.get(key, 0)
-                report_lines.append(f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | New: 0 | Updated: 0")
-                table_results[key] = {"all_chat_rows": source_count, "back_db_rows": back_count,
-                                      "inserted": 0, "updated": 0, "unchanged": source_count}
-            group_result = _backup_send_group_report_chunks(bot_instance, report_lines)
+            group_result = _backup_success_report(
+                bot_instance, destination_conn, tables, table_counts, table_results, totals
+            )
             return {"status": "no_changes", "stage": stage,
                     "group_report": group_result, **totals, "table_counts": table_counts,
                     "table_results": table_results}
@@ -6179,27 +6198,9 @@ def run_back_db_backup(bot_instance):
         finally:
             cur.close()
 
-        finish = [
-            "ALL CHAT → BACK DB BACKUP COMPLETED SUCCESSFULLY ✅",
-            f"Finished: {completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-            f"Tables included: {len(tables)} | Excluded: movies_name",
-            f"Total All Chat rows scanned: {totals['rows_seen']:,}",
-            f"New rows copied: {totals['inserted']:,} | Updated: {totals['updated']:,} | Unchanged: {totals['unchanged']:,}",
-            "",
-            "PER-TABLE ROW COUNTS (ALL CHAT | BACK DB | NEW | UPDATED | UNCHANGED):"
-        ]
-        for t in tables:
-            schema_name, table_name = t["schema_name"], t["table_name"]
-            key = f"{schema_name}.{table_name}"
-            result = table_results.get(key, {})
-            source_count = table_counts.get(key, 0)
-            back_count = _backup_destination_table_count(destination_conn, schema_name, table_name)
-            finish.append(
-                f"{key} | AllChat: {source_count:,} | BackDB: {back_count:,} | "
-                f"New: {result.get('inserted', 0):,} | Updated: {result.get('updated', 0):,} | "
-                f"Unchanged: {result.get('unchanged', 0):,}"
-            )
-        group_result = _backup_send_group_report_chunks(bot_instance, finish)
+        group_result = _backup_success_report(
+            bot_instance, destination_conn, tables, table_counts, table_results, totals
+        )
         return {"status": "success", "stage": "completed",
                 "group_report": group_result, **totals, "table_counts": table_counts,
                 "table_results": table_results}
@@ -6264,87 +6265,32 @@ def _backup_scheduler_loop(bot_instance):
     interval = _backup_interval_seconds()
     if interval <= 0:
         logging.info("BACKUP DISABLED: BACKUP_HOUR=0 and BACKUP_MINS=0")
-        _backup_admin_notify(bot_instance, "BACKUP DISABLED: both BACKUP_HOUR and BACKUP_MINS are 0.")
         return
 
     next_run = datetime.now().astimezone() + __import__("datetime").timedelta(seconds=interval)
     logging.info("BACKUP scheduler started; interval=%s seconds; first run=%s", interval, next_run)
     while not _BACKUP_STOP_EVENT.wait(interval):
-        due_at = datetime.now().astimezone()
-        platform = _backup_platform_details()
-        due_message = (
-            "BACKUP SCHEDULE TIME REACHED ⏰\n"
-            f"Scheduled interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
-            f"Due/entered at: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            "Status: BACKUP PROCESS ENTERED; beginning database connections.\n"
-            f"Render detected: {platform['render']} | Host: {platform['host']}"
-        )
-        admin_due = _backup_admin_notify(bot_instance, due_message)
-        group_start = _backup_group_send_test(
-            bot_instance,
-            "BACKUP STARTED ⏳\n"
-            f"Time: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            f"Interval: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
-            "Connecting to All Chat DB and Back DB..."
-        )
         try:
             result = run_back_db_backup(bot_instance)
-            finished_at = datetime.now().astimezone()
             if result.get("status") == "error":
-                outcome = (
-                    "BACKUP FAILED ❌\n"
-                    f"Stage: {result.get('stage')}\n"
-                    f"Error type: {result.get('error_type')}\n"
-                    f"Error: {str(result.get('error'))[:2200]}"
-                )
-            elif result.get("status") == "no_changes":
-                outcome = (
-                    "BACKUP CHECK COMPLETED — NO CHANGES ℹ️\n"
-                    "The schedule worked and both database checks completed; no rows needed copying."
-                )
-            elif result.get("status") == "success":
-                outcome = (
-                    "BACKUP COMPLETED SUCCESSFULLY ✅\n"
-                    f"Tables: {result.get('tables')} | Scanned: {result.get('rows_seen')}\n"
-                    f"Inserted: {result.get('inserted')} | Updated: {result.get('updated')} | Unchanged: {result.get('unchanged')}"
-                )
+                # run_back_db_backup already sends the detailed failure to the group.
+                logging.error("Scheduled backup failed at %s: %s", result.get("stage"), result.get("error"))
+            elif result.get("status") in ("success", "no_changes"):
+                logging.info("Scheduled backup completed: %s", result.get("status"))
             else:
-                outcome = f"BACKUP DID NOT RUN FULLY ⚠️\nResult: {result}"
-            group_result = result.get("group_report") or {
-                "ok": bool(_BACKUP_LAST_GROUP_SEND_OK),
-                "error": _BACKUP_LAST_GROUP_SEND_ERROR,
-            }
-            group_status = "SUCCESS" if group_result.get("ok") else "FAILED"
-            group_error = group_result.get("error") or "None"
-            admin_message = (
-                "BACKUP DIAGNOSTIC REPORT 📋\n"
-                f"Scheduled time reached: YES\n"
-                f"Backup function entered: YES\n"
-                f"Started: {due_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                f"Finished: {finished_at.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                f"Interval setting: {BACKUP_HOUR}h {BACKUP_MINS}m\n"
-                f"All Chat DB: {'CONNECTED/READ' if result.get('status') != 'error' or result.get('stage') != 'connecting_to_all_chat_db' else 'CONNECTION FAILED'}\n"
-                f"Back DB: {'CONNECTED/USED' if result.get('stage') not in ('connecting_to_all_chat_db','reading_all_chat_generation','connecting_to_back_db') else ('CONNECTION FAILED' if result.get('stage') == 'connecting_to_back_db' else 'NOT REACHED')}\n"
-                f"Group send: {group_status}\nGroup error: {group_error}\n"
-                f"Admin due report sent: {'YES' if admin_due.get('ok') else 'NO'}\n"
-                f"Render detected: {platform['render']}\nHost: {platform['host']}\n"
-                f"Python: {platform['python']} | Timezone: {platform['timezone']}\n\n"
-                f"{outcome}"
-            )
-            admin_result = _backup_admin_notify(bot_instance, admin_message)
-            if not admin_result.get("ok"):
-                logging.error("BACKUP FINAL ADMIN REPORT FAILED: %s", admin_result.get("error"))
+                logging.warning("Scheduled backup did not run: %r", result)
         except Exception as exc:
             logging.exception("UNHANDLED BACKUP SCHEDULER ERROR")
-            _backup_admin_notify(
-                bot_instance,
-                "BACKUP SCHEDULER CRASH/EXCEPTION ❌\n"
-                f"Time: {datetime.now().astimezone()}\n"
-                f"Error: {type(exc).__name__}: {str(exc)[:2200]}\n"
-                f"Group start message: {'SUCCESS' if group_start.get('ok') else 'FAILED'}\n"
-                f"Group error: {group_start.get('error') or 'None'}\n"
-                f"Render detected: {platform['render']} | Host: {platform['host']}"
-            )
+            try:
+                _backup_notify(
+                    bot_instance,
+                    "BACKUP FAILED ❌\n"
+                    f"Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+                    f"Error type: {type(exc).__name__}\n"
+                    f"Error: {str(exc)[:2500]}"
+                )
+            except Exception:
+                logging.exception("Could not send scheduler failure to backup group")
             _BACKUP_STOP_EVENT.wait(BACKUP_RETRY_SECONDS)
 
 
@@ -6363,37 +6309,16 @@ def start_backup_scheduler(bot_instance, all_chat_database_url=None, back_db_url
             _BACKUP_DESTINATION_URL_OVERRIDE = str(back_db_url)
         if interval <= 0:
             logging.info("Automatic backup disabled by settings")
-            _backup_admin_notify(bot_instance, "BACKUP NOT STARTED: BACKUP_HOUR=0 and BACKUP_MINS=0.")
             return False
         if bot_instance is None:
             raise ValueError("Pass the Telegram bot object: start_backup_scheduler(bot)")
 
-        # The private admin ID is required for diagnostics. Accept either
-        # BACKUP_ADMIN_ID or the bot's existing ADMIN_ID/OWNER_ID setting.
-        targets = _backup_admin_targets()
-        if not targets:
-            logging.error("No admin ID found. Define ADMIN_ID or BACKUP_ADMIN_ID to receive diagnostics.")
         if not BACKUP_REPORT_GROUP_ID:
             raise ValueError("Set BACKUP_REPORT_GROUP_ID to the backup report group ID")
 
         _BACKUP_STOP_EVENT.clear()
         _BACKUP_SCHEDULER_STARTED_AT = datetime.now().astimezone()
-        platform = _backup_platform_details()
         next_run = _BACKUP_SCHEDULER_STARTED_AT + __import__("datetime").timedelta(seconds=interval)
-        startup_message = (
-            "BACKUP SCHEDULER STARTED ✅\n"
-            f"Started: {_BACKUP_SCHEDULER_STARTED_AT.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
-            f"Next scheduled run: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            f"Report group ID: {BACKUP_REPORT_GROUP_ID}\n"
-            f"Render detected: {platform['render']} | Host: {platform['host']}\n"
-            "The first backup runs after the full interval, not immediately."
-        )
-        admin_result = _backup_admin_notify(bot_instance, startup_message)
-        if not admin_result.get("ok"):
-            # Do not disable database backup just because the private admin
-            # diagnostic message could not be delivered. Keep the failure in logs.
-            logging.error("Scheduler started without startup admin delivery: %s", admin_result.get("error"))
 
         _BACKUP_THREAD = threading.Thread(
             target=_backup_scheduler_loop,
@@ -6456,21 +6381,13 @@ def _backup_auto_bootstrap():
                     source_url,
                     destination_url,
                 )
-                message = (
-                    "BACKUP AUTO-START CHECK ✅\n"
-                    f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-                    f"Scheduler start result: {started}\n"
-                    f"Interval: {BACKUP_HOUR} hour(s), {BACKUP_MINS} minute(s)\n"
-                    "The scheduler will send a diagnostic report when each scheduled run begins."
-                )
-                _backup_admin_notify(main_bot, message)
                 logging.info("BACKUP automatic bootstrap completed; started=%s", started)
                 return
             except Exception as exc:
                 last_reason = f"{type(exc).__name__}: {exc}"
                 logging.exception("BACKUP AUTOMATIC STARTUP FAILED")
                 if main_bot is not None:
-                    _backup_admin_notify(
+                    _backup_notify(
                         main_bot,
                         "BACKUP AUTO-START FAILED ❌\n"
                         f"Time: {datetime.now().astimezone()}\n"
@@ -6488,7 +6405,7 @@ def _backup_auto_bootstrap():
     logging.error("BACKUP AUTO-START ABORTED after %s seconds: %s", max_wait_seconds, last_reason)
     main_bot = globals().get("bot")
     if main_bot is not None:
-        _backup_admin_notify(
+        _backup_notify(
             main_bot,
             "BACKUP AUTO-START ABORTED ❌\n"
             f"Waited: {max_wait_seconds} seconds\n"
@@ -6522,10 +6439,6 @@ start_backup_auto_on_import()
 # ============================================================
 # END BACKUP SYSTEM
 # ============================================================
-
-
-
-
 
 
 
