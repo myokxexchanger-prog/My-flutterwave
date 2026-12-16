@@ -2268,8 +2268,8 @@ FLW_BASE = "https://api.flutterwave.com/v3"
 
 
 
-BACKUP_HOUR = 0
-BACKUP_MINS = 2
+BACKUP_HOUR = 10
+BACKUP_MINS = 0
 
 BACKUP_REPORT_GROUP_ID = -1005751862374
 
@@ -14091,7 +14091,7 @@ def photo_system_finish_order(operator_id, session, movie_title, amount, source,
         "💳 Pay ₦%s" % f"{int(amount):,}", url=payment_url, style="primary"
     ))
     keyboard.add(types.InlineKeyboardButton(
-        "👛 Pay with Wallet", callback_data=f"walletpay:{order_id}", style="success"
+        "?? Pay with Wallet", callback_data=f"walletpay:{order_id}", style="success"
     ))
     company_items = selected_items or [
         {"title": movie_title, "file_id": x.get("file_id"), "file_name": x.get("file_name", "")}
@@ -16090,7 +16090,7 @@ def send_sallah_gift(msg):
 💰 An saka maka kyauta a wallet ɗinka — gwargwadon yadda ka siya fim a wurinmu.
 👉 Ka duba wallet ɗinka an tura maka kuɗinka.
 
-📦 Your Orders: {total_orders}
+?? Your Orders: {total_orders}
 💰 Kyautarka: ₦{amount}
 
 Muna godiya sosai 🙏  
